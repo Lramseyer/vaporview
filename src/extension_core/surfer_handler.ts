@@ -74,10 +74,8 @@ export class SurferFormatHandler implements WaveformFileParser {
   private readonly service: filehandler.Imports.Promisified = {
     log: (msg: string) => { console.log(msg); },
     outputlog: (msg: string) => { this.providerDelegate.logOutputChannel(msg); },
-    fsreadptr: (_fd: number, _offset: bigint, _ptr: number, _length: number): number => {
-      // Remote server doesn't use direct file reads
-      return 0;
-    },
+    // Remote server doesn't use direct file reads
+    fsreadptr: (_fd: number, _offset: bigint, _ptr: number, _length: number): number => {return 0;},
     setscopetop: (name: string, id: number, tpe: string) => {
       const scope = createScope(name, tpe, [], id, -1, this.uri);
       this.netlistTop.push(scope);

@@ -3,6 +3,7 @@
 ## 1.6.2 - Upcoming Release
 
 - Added search buttons to scopes in netlist search to confine search
+- Fix wasm file descriptor glitch with multiple large FST files @heyfey
 
 ## 1.6.1 - 11/6/2026 - Latest Release
 

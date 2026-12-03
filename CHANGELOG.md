@@ -1,5 +1,9 @@
 # Change Log
 
+## 1.6.2 - Upcoming Release
+
+- Added search buttons to scopes in netlist search to confine search
+
 ## 1.6.1 - 11/6/2026 - Latest Release
 
 - X/Z values draw at half height

@@ -847,6 +847,7 @@ export type NetlistSearchEntry = {
   paramValue: string
   msb: number
   lsb: number
+  id: number
 }
 
 interface NetlistQuickPickItem extends vscode.QuickPickItem {
@@ -854,6 +855,7 @@ interface NetlistQuickPickItem extends vscode.QuickPickItem {
   isVar: boolean;
   msb: number;
   lsb: number;
+  id: number;
 }
 
 export class NetlistSearchQuickPick {
@@ -865,6 +867,10 @@ export class NetlistSearchQuickPick {
   private searchScopeId: number | undefined;
   private searchScopeName: string = "Top Level";
   private searchScopeTextLength: number = 0;
+  private readonly searchButton = {
+    iconPath: new vscode.ThemeIcon("search"),
+    tooltip: "Search Scope"
+  }
 
   constructor() {
     this.quickPick = vscode.window.createQuickPick<NetlistQuickPickItem>();
@@ -875,6 +881,7 @@ export class NetlistSearchQuickPick {
 
     this.quickPick.onDidChangeValue((value) => this.applyFilter(value));
     this.quickPick.onDidAccept(() => this.onAccept());
+    this.quickPick.onDidTriggerItemButton((e) => this.onButton(e))
   }
 
   public show(document: VaporviewDocument, scopeId: number | undefined) {
@@ -931,6 +938,7 @@ export class NetlistSearchQuickPick {
     this.quickPick.items = searchResult.searchResults.map(result => {
       const icon       = result.isVar ? getVarIcon(result.type) : getScopeIcon(result.type);
       const bitRange   = result.isVar ? bitRangeString(result.msb, result.lsb, true) : "";
+      const buttons    = result.isVar ? [] : [this.searchButton];
       const paramValue = result.paramValue ? ": " + parseParamValue(result.paramValue) : "";
       const detail     = result.instancePath.slice(this.searchScopeTextLength);
       return {
@@ -942,6 +950,8 @@ export class NetlistSearchQuickPick {
         msb: result.msb || 0,
         lsb: result.lsb || 0,
         iconPath: icon,
+        id: result.id,
+        buttons: buttons,
       };
     });
     this.quickPick.busy = false;
@@ -952,6 +962,16 @@ export class NetlistSearchQuickPick {
       if (next !== query) {
         this.applyFilter(next);
       }
+    }
+  }
+
+  private onButton(event: vscode.QuickPickItemButtonEvent<NetlistQuickPickItem>) {
+    const item   = event.item;
+    const button = event.button;
+
+    if (button.tooltip === this.searchButton.tooltip && this.document) {
+      this.quickPick.value = "";
+      this.show(this.document, item.id);
     }
   }
 

@@ -12,7 +12,7 @@ use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use lazy_static::lazy_static;
 use std::sync::Mutex;
 use std::cmp::max;
-use wellen::{FileFormat, Hierarchy, Item, ScopeRef, Signal, SignalRef, SignalSource, TimeTable, TimescaleUnit, WellenError, VarRef, Var, Scope};
+use wellen::{FileFormat, Hierarchy, ItemRef, ScopeRef, Signal, SignalRef, SignalSource, TimeTable, TimescaleUnit, WellenError, VarRef, Var, Scope};
 use wellen::viewers::{read_body, read_header, ReadBodyContinuation, HeaderResult};
 use wellen::LoadOptions;
 use core::ops::Index;
@@ -378,6 +378,7 @@ struct SearchEntry {
   param_value: String,
   msb: i32,
   lsb: i32,
+  id: i32,
 }
 
 #[derive(serde::Serialize)]
@@ -388,9 +389,11 @@ struct SearchResult {
   search_results: Vec<SearchEntry>,
 }
 
-fn var_search_entry(var_data: &Var, hierarchy: &Hierarchy) -> SearchEntry {
+fn var_search_entry(var_ref: &VarRef, hierarchy: &Hierarchy) -> SearchEntry {
+  let var_data = hierarchy.index(*var_ref);
   let param_value = get_parameter_value(var_data.signal_ref().index() as u32).unwrap_or_default();
   let index = var_data.index();
+  let id  = var_ref.index();
   // if index is Some, then get the msb and lsb
   let (msb, lsb) = match index {
     Some(i) => {(i.msb() as i32, i.lsb() as i32)},
@@ -404,10 +407,14 @@ fn var_search_entry(var_data: &Var, hierarchy: &Hierarchy) -> SearchEntry {
     param_value: param_value,
     msb: msb,
     lsb: lsb,
+    id: id as i32,
   };
 }
 
-fn scope_search_entry(scope_data: &Scope, hierarchy: &Hierarchy) -> SearchEntry {
+fn scope_search_entry(scope_ref: &ScopeRef, hierarchy: &Hierarchy) -> SearchEntry {
+  let scope_data = hierarchy.index(*scope_ref);
+  let id = scope_ref.index();
+
   return SearchEntry {
     instance_path: scope_data.full_name(hierarchy).to_string(),
     item_type: format!("{:?}", scope_data.scope_type()),
@@ -415,29 +422,30 @@ fn scope_search_entry(scope_data: &Scope, hierarchy: &Hierarchy) -> SearchEntry 
     param_value: String::new(),
     msb: -1,
     lsb: -1,
+    id: id as i32
   };
 }
 
-fn get_all_vars<'h>(hierarchy: &'h Hierarchy, scope: Option<&'h Scope>) -> Box<dyn Iterator<Item = &'h Var> + 'h> {
+fn get_all_vars<'h>(hierarchy: &'h Hierarchy, scope: Option<&'h Scope>) -> Box<dyn Iterator<Item = VarRef> + 'h> {
   match scope {
-    None => Box::new(hierarchy.all_vars().map(move |v| hierarchy.index(v))),
-    Some(s) => Box::new(s.all_vars(hierarchy).map(move |v| hierarchy.index(v)))
+    None => Box::new(hierarchy.all_vars()),
+    Some(s) => Box::new(s.all_vars(hierarchy))
   }
 }
 
-fn get_all_scopes<'h>(hierarchy: &'h Hierarchy, scope: Option<&'h Scope>) -> Box<dyn Iterator<Item = &'h Scope> + 'h> {
+fn get_all_scopes<'h>(hierarchy: &'h Hierarchy, scope: Option<&'h Scope>) -> Box<dyn Iterator<Item = ScopeRef> + 'h> {
   match scope {
-    None => Box::new(hierarchy.all_scopes().map(move |s| hierarchy.index(s))),
-    Some(s) => Box::new(s.all_scopes(hierarchy).map(move |sr| hierarchy.index(sr)))
+    None => Box::new(hierarchy.all_scopes()),
+    Some(s) => Box::new(s.all_scopes(hierarchy))
   }
 }
 
 fn search<'h>(
   hierarchy: &'h Hierarchy,
   scope_path: Vec<&str>,
-  iter_scopes: impl Iterator<Item = &'h Scope>,
-  iter_vars: Option<impl Iterator<Item = &'h Var>>,
-  search_results: &mut Vec<Item<'h>>,
+  iter_scopes: impl Iterator<Item = ScopeRef>,
+  iter_vars: Option<impl Iterator<Item = VarRef>>,
+  search_results: &mut Vec<ItemRef>,
 ) {
 
   if scope_path.is_empty() { return; }
@@ -445,22 +453,19 @@ fn search<'h>(
   let new_scope_path = scope_path[1..].to_vec();
   let search_depth = new_scope_path.len();
 
-  for scope_data in iter_scopes {
+  for scope_ref in iter_scopes {
+    let scope_data = hierarchy.index(scope_ref);
     let name = scope_data.name(hierarchy).to_string().to_lowercase();
     if name.contains(&search_string) {
       if search_depth == 0 {
-        search_results.push(Item::Scope(scope_data));
+        search_results.push(ItemRef::Scope(scope_ref));
       } else {
         // Collect children before recursing to avoid overlapping borrows
         let search_scope_path = new_scope_path.clone();
-        let child_scopes: Vec<&'h Scope> = scope_data.scopes(hierarchy)
-          .map(|scope_ref| hierarchy.index(scope_ref))
-          .collect();
-        let mut child_vars: Option<Vec<&'h Var>> = None;
+        let child_scopes: Vec<ScopeRef> = scope_data.scopes(hierarchy).collect();
+        let mut child_vars: Option<Vec<VarRef>> = None;
         if search_depth == 1 {
-          let var_iter: Vec<&'h Var> = scope_data.vars(hierarchy)
-            .map(|var_ref| hierarchy.index(var_ref))
-            .collect();
+          let var_iter: Vec<VarRef> = scope_data.vars(hierarchy).collect();
           child_vars = Some(var_iter);
         }
         search(hierarchy, search_scope_path, child_scopes.into_iter(), child_vars.map(|v| v.into_iter()), search_results);
@@ -470,10 +475,11 @@ fn search<'h>(
 
   if search_depth > 0 { return; }
   if let Some(iter_vars) = iter_vars {
-    for var_data in iter_vars {
+    for var_ref in iter_vars {
+      let var_data = hierarchy.index(var_ref);
       let name = var_data.name(hierarchy).to_string().to_lowercase();
       if name.contains(&search_string) {
-        search_results.push(Item::Var(var_data));
+        search_results.push(ItemRef::Var(var_ref));
       }
     }
   }
@@ -951,7 +957,7 @@ impl Guest for Filecontext {
       }
     }
 
-    let mut search_results: Vec<Item> = Vec::new();
+    let mut search_results: Vec<ItemRef> = Vec::new();
     let lower_query = searchquery.to_lowercase();
     let scope_path = lower_query.split(".").collect::<Vec<&str>>();
 
@@ -971,8 +977,8 @@ impl Guest for Filecontext {
       .take(return_amount)
       .map(|s| {
         match s {
-          Item::Scope(s) => {scope_search_entry(s, hierarchy)},
-          Item::Var(v) => {var_search_entry(v, hierarchy)},
+          ItemRef::Scope(s) => {scope_search_entry(s, hierarchy)},
+          ItemRef::Var(v) => {var_search_entry(v, hierarchy)},
         }
       }).collect::<Vec<SearchEntry>>();
     let result: SearchResult = SearchResult { total_results: total, search_results: results_slice };

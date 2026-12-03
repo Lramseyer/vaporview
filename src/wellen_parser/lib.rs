@@ -12,7 +12,7 @@ use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use lazy_static::lazy_static;
 use std::sync::Mutex;
 use std::cmp::max;
-use wellen::{FileFormat, Hierarchy, ItemRef, ScopeRef, Signal, SignalRef, SignalSource, TimeTable, TimescaleUnit, WellenError, VarRef, Var, Scope};
+use wellen::{FileFormat, Hierarchy, ItemRef, ScopeRef, Signal, SignalRef, SignalSource, TimeTable, TimescaleUnit, WellenError, VarRef, Scope};
 use wellen::viewers::{read_body, read_header, ReadBodyContinuation, HeaderResult};
 use wellen::LoadOptions;
 use core::ops::Index;

@@ -78,10 +78,6 @@ export class SurferFormatHandler implements WaveformFileParser {
       // Remote server doesn't use direct file reads
       return 0;
     },
-    getsize: (fd: number): bigint => {
-      // Remote server doesn't use direct file access
-      return BigInt(0);
-    },
     setscopetop: (name: string, id: number, tpe: string) => {
       const scope = createScope(name, tpe, [], id, -1, this.uri);
       this.netlistTop.push(scope);
@@ -136,26 +132,6 @@ export class SurferFormatHandler implements WaveformFileParser {
       } as CompressedValueChangeDataChunk);
     }
   };
-
-  async _load(): Promise<void> {
-    this.providerDelegate.logOutputChannel("Connecting to remote server: " + this.serverUrl);
-
-    await vscode.window.withProgress({
-      location: vscode.ProgressLocation.Notification,
-      title: "Connecting to remote server " + this.serverUrl,
-      cancellable: false
-    }, async () => {
-      try {
-        await loadRemoteHierarchy(this.serverUrl, this.wasmApi!, this.bearerToken);
-        await loadRemoteTimeTable(this.serverUrl, this.wasmApi!, this.bearerToken);
-      } catch (error) {
-        this.providerDelegate.logOutputChannel("Failed to connect to remote server: " + error);
-        throw error;
-      }
-    });
-
-    this.loadTopLevelParameters();
-  }
 
   async loadNetlist(): Promise<void> {
     this.providerDelegate.logOutputChannel("Connecting to remote server: " + this.serverUrl);
@@ -214,6 +190,7 @@ export class SurferFormatHandler implements WaveformFileParser {
         param.setParamAndTooltip(paramValue[1]);
       }
     });
+    this.providerDelegate.updateViews(this.uri);
     this.parametersLoaded = true;
   }
 
@@ -222,66 +199,30 @@ export class SurferFormatHandler implements WaveformFileParser {
     if (!this.wasmApi) { return []; }
     if (element.children.length > 0) { return element.children; }
 
-    //let scopePath = "";
-    //if (element.scopePath !== "") { scopePath += element.scopePath + "."; }
-    //scopePath += element.name;
-    const scopePath = element.scopePath.concat([element.name]); 
+    const scopePath    = element.scopePath.concat([element.name]); 
     let itemsRemaining = Infinity;
-    let startIndex = 0;
+    let startIndex     = 0;
+    let callLimit      = 255;
     const result: NetlistItem[] = [];
 
-    let callLimit = 255;
-    const varTable: Record<string, NetlistItem[]> = {};
     while (itemsRemaining > 0) {
-      const children = await this.wasmApi!.getchildren(element.netlistId, startIndex);
+      const children   = await this.wasmApi!.getchildren(element.netlistId, startIndex);
       const childItems = JSON.parse(children);
-      itemsRemaining = childItems.remainingItems;
-      startIndex += childItems.totalReturned;
+      itemsRemaining   = childItems.remainingItems;
+      startIndex      += childItems.totalReturned;
 
-      childItems.scopes.forEach((child: { name: string; type: string; id: number }) => {
-        result.push(createScope(child.name, child.type, scopePath, child.id, -1, this.uri));
-      });
-      childItems.vars.forEach((child: { name: string; paramValue: string; type: string; encoding: string; netlistId: number; signalId: number; width: number; msb: number; lsb: number; enumType: string }) => {
-        const encoding = child.encoding.split('(')[0];
-        const varItem = createVar(child.name, child.paramValue, child.type, encoding, scopePath, child.netlistId, child.signalId, child.width, child.msb, child.lsb, child.enumType, false /*isFsdb*/, this.uri);
-        if (varTable[child.name] === undefined) {
-          varTable[child.name] = [varItem];
-        } else {
-          varTable[child.name].push(varItem);
-        }
-      });
+      const scopes: NetlistItem[] = childItems.scopes?.map((child: { name: string; type: string; id: number }) => {
+        return createScope(child.name, child.type, scopePath, child.id, -1, this.uri);
+      }) || [];
+      const vars: NetlistItem[] = childItems.vars?.map((child: { name: string; paramValue: string; type: string; encoding: string; netlistId: number; signalId: number; width: number; msb: number; lsb: number; enumType: string }) => {
+        return createVar(child.name, child.paramValue, child.type, child.encoding.split('(')[0], scopePath, child.netlistId, child.signalId, child.width, child.msb, child.lsb, child.enumType, false /*isFsdb*/, this.uri);
+      }) || [];
+
+      result.push(...scopes);
+      result.push(...vars);
 
       callLimit--;
-      if (callLimit <= 0) { break; }
-    }
-
-    for (const [_key, value] of Object.entries(varTable)) {
-      if (value.length === 1) {
-        result.push(value[0]);
-      } else {
-        const varList = value;
-        const bitList: NetlistItem[] = [];
-        const busList: NetlistItem[] = [];
-        let maxWidth = 0;
-        let parent: NetlistItem | undefined;
-        varList.forEach((varItem) => {
-          if (varItem.width === 1) { bitList.push(varItem); }
-          else { busList.push(varItem); }
-        });
-        busList.forEach((busItem: NetlistItem) => {
-          if (busItem.width > maxWidth) {
-            maxWidth = busItem.width;
-            parent = busItem;
-          }
-          result.push(busItem);
-        });
-        if (parent !== undefined) {
-          parent.children = bitList;
-          parent.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
-        } else {
-          result.push(...bitList);
-        }
-      }
+      if (callLimit <= 0) {break;}
     }
 
     return result;
@@ -305,6 +246,7 @@ export class SurferFormatHandler implements WaveformFileParser {
         });
       });
     }
+    this.loadTopLevelParameters();
   }
 
   async getEnumData(enumList: EnumQueueEntry[]): Promise<void> {

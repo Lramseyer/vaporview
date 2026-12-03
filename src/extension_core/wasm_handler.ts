@@ -155,7 +155,6 @@ export class WasmFormatHandler implements WaveformFileParser {
     // fsreadptr is handled entirely inside worker.ts (Worker-local shim).
     // This stub satisfies the TypeScript interface; it is never dispatched here.
     fsreadptr: (_fd: number, _offset: bigint, _ptr: number, _length: number): number => {return 0;},
-    getsize: (fd: number): bigint => { return BigInt(this.fileReader.fileSize); },
     setscopetop: (name: string, id: number, tpe: string) => {
       const scope = createScope(name, tpe, [], id, -1, this.uri);
       this.netlistTop.push(scope);
@@ -338,8 +337,14 @@ export class WasmFormatHandler implements WaveformFileParser {
   }
 
   async getValuesAtTime(time: number, instancePaths: string[]): Promise<ValuesAtTimeResult[]> {
-    const result = await this.wasmApi!.getvaluesattime(BigInt(time), instancePaths.join(" "));
-    return JSON.parse(result);
+    if (!this.wasmApi) { return []; }
+    try {
+      const result = await this.wasmApi!.getvaluesattime(BigInt(time), instancePaths.join(" "));
+      return JSON.parse(result);
+    } catch (error) {
+      this.providerDelegate.logOutputChannel("Failed to get values at time from remote server: " + error);
+      return [];
+    }
   }
 
   public async searchNetlist(searchString: string, scopeId: number): Promise<NetlistSearchResult> {

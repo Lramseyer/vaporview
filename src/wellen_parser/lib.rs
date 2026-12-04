@@ -766,37 +766,41 @@ pub fn getsignaldata(signalidlist: Vec<u32>) {
     } else {
       signals_loaded = load_parameters_and_signals(signal_ref_list, hierarchy, signal_source);
     }
-    signals_loaded.iter().for_each(|signal| {
-      let signal_ref = signal.signal_ref();
-      let signalid = signal_ref.index() as u32;
-      let time_index = signal.time_indices();
-      let value_changes = time_index.len();
-      let data_offset = signal.get_offset(0);
 
-      // Find out if the signal data is a real or string
-      let width = match data_offset {
-        Some(offset) => {
-          let value = signal.get_value_at(&offset, 0);
-          let bits = value.width();
-          match bits {
-            Some(b) => b,
-            None => 0,
-          }
-        }, None => 0
-      };
-      let vc_data_size = (value_changes as u32) * (width + 8);
-      // We only want to use compression on bit vectors with lots of value changes
-      let use_compression = (width > 0) && (vc_data_size > 65000);
-
-      if use_compression {
-        parse_value_change_data_lz4(signal, &time_index, signalid);
-      } else {
-        parse_value_change_data_json(signal, &time_index, signalid);
-      }
-      //log(&format!("Signal Data Sent!"));
-    });
-
+    send_signals(signals_loaded);
   }
+
+fn send_signals (signal_list: Vec<Signal>) {
+  signal_list.iter().for_each(|signal| {
+    let signal_ref = signal.signal_ref();
+    let signalid = signal_ref.index() as u32;
+    let time_index = signal.time_indices();
+    let value_changes = time_index.len();
+    let data_offset = signal.get_offset(0);
+
+    // Find out if the signal data is a real or string
+    let width = match data_offset {
+      Some(offset) => {
+        let value = signal.get_value_at(&offset, 0);
+        let bits = value.width();
+        match bits {
+          Some(b) => b,
+          None => 0,
+        }
+      }, None => 0
+    };
+    let vc_data_size = (value_changes as u32) * (width + 8);
+    // We only want to use compression on bit vectors with lots of value changes
+    let use_compression = (width > 0) && (vc_data_size > 65000);
+
+    if use_compression {
+      parse_value_change_data_lz4(signal, &time_index, signalid);
+    } else {
+      parse_value_change_data_json(signal, &time_index, signalid);
+    }
+    //log(&format!("Signal Data Sent!"));
+  });
+}
 
 #[wasm_bindgen]
 pub fn getenumdata(netlistidlist: Vec<u32>) {

@@ -1,64 +1,29 @@
-use wellen::{FileFormat, Hierarchy, TimescaleUnit, CompressedTimeTable};
+use wellen::{FileFormat, Hierarchy, CompressedTimeTable};
 use bincode::Options;
 
-use crate::{BINCODE_OPTIONS, _hierarchy, _file_format, _time_table, _chunks, _total_chunks, get_scope_data, get_var_data, outputlog, setmetadata, setscopetop, setvartop, setchunksize, sendtransitiondatachunk, SurferStatus};
+use crate::{_file_format, _hierarchy, _time_table, BINCODE_OPTIONS, SurferStatus, outputlog, process_hierarchy, process_time_table, sendtransitiondatachunk, setchunksize};
 
 const MAX_CHUNK_SIZE: u32 = 1024 * 32;
-
-pub enum ChunkType {
-  Hierarchy,
-  TimeTable,
-  Signals,
-}
 
 pub struct SurferRemote;
 
 /*
   These are the four routes that the surfer server uses (get_status, get_hierarchy, get_timetable, get_signals).
-  I couldn't get async functions to work in Rust, so the HTTP call is done in Typescript and the response bytes 
-  are passed to these functions. I also noticed that wasm crashed when the byte vector was too large, so I split 
-  the data into chunks. It is more complicated than I would like, but it works.
+  The HTTP call is done in Typescript and the full response body is passed to these functions.
  */
 
 impl SurferRemote {
-  fn handle_chunk(chunk_type: ChunkType, chunk_data: Vec<u8>, chunk_index: u32, total_chunks: u32) {
-    let process_fn = match chunk_type {
-      ChunkType::Hierarchy => Self::loadremotehierarchy,
-      ChunkType::TimeTable => Self::loadremotetimetable,
-      ChunkType::Signals => Self::loadremotesignals,
-    };
-    
-    Self::handle_chunk_impl(process_fn, chunk_data, chunk_index, total_chunks);
-  }
-
-  fn handle_chunk_impl(
-    process_fn: fn(Vec<u8>),
-    chunk_data: Vec<u8>,
-    chunk_index: u32,
-    total_chunks: u32,
-  ) {
-    let (mut chunks, mut total_chunks_ref) = (
-      _chunks.lock().unwrap(),
-      _total_chunks.lock().unwrap()
-    );
-    
-    if chunk_index == 0 {
-      *total_chunks_ref = total_chunks;
-      chunks.clear();
-      chunks.resize(total_chunks as usize, Vec::new());
+  // data_type values must match RemoteDataType in surfer_handler.ts
+  // Returns the remote filename for status data, and an empty string otherwise.
+  pub fn loadremotedata(data_type: u32, data: Vec<u8>) -> String {
+    match data_type {
+      0 => Self::loadremotehierarchy(data),
+      1 => Self::loadremotetimetable(data),
+      2 => Self::loadremotesignals(data),
+      3 => return Self::loadremotestatus(data),
+      _ => outputlog(&format!("Invalid remote data type: {}", data_type)),
     }
-    
-    chunks[chunk_index as usize] = chunk_data;
-    
-    if chunks.iter().all(|chunk| !chunk.is_empty()) {
-      let mut reassembled_data = Vec::new();
-      for chunk in chunks.iter() {
-        reassembled_data.extend_from_slice(chunk);
-      }
-      process_fn(reassembled_data);
-      chunks.clear();
-      *total_chunks_ref = 0;
-    }
+    String::new()
   }
 
   pub fn loadremotestatus(status_data: Vec<u8>) -> String {
@@ -120,35 +85,7 @@ impl SurferRemote {
     *global_file_format = file_format;
     
     let hier = global_hierarchy.as_ref().unwrap();
-    let scope_count = hier.scopes().count() as u32;
-    let var_count = hier.vars().count() as u32;
-    
-    let time_unit = hier.timescale().map_or("s".to_string(), |scale| {
-      match scale.unit {
-        TimescaleUnit::ZeptoSeconds => "zs",
-        TimescaleUnit::AttoSeconds => "as",
-        TimescaleUnit::FemtoSeconds => "fs",
-        TimescaleUnit::PicoSeconds => "ps",
-        TimescaleUnit::NanoSeconds => "ns",
-        TimescaleUnit::MicroSeconds => "us",
-        TimescaleUnit::MilliSeconds => "ms",
-        TimescaleUnit::Seconds | TimescaleUnit::Unknown => "s",
-      }.to_string()
-    });
-    
-    let time_scale = hier.timescale().map_or(1, |scale| scale.factor) as u32;
-    setmetadata(scope_count, var_count, time_scale, &time_unit);
-    
-    for s in hier.scopes() {
-      let scope_data = get_scope_data(hier, s);
-      setscopetop(&scope_data.name, scope_data.id, &scope_data.tpe);
-    }
-    
-    for v in hier.vars() {
-      let var_data = get_var_data(hier, v);
-      setvartop(&var_data.name, var_data.id, var_data.signal_id, &var_data.var_type, &var_data.encoding, var_data.width, var_data.msb, var_data.lsb, &var_data.enum_name);
-    }
-    
+    process_hierarchy(hier);
   }
 
   pub fn loadremotetimetable(timetable_data: Vec<u8>) {
@@ -163,23 +100,8 @@ impl SurferRemote {
     let time_table = compressed.uncompress();
     let mut global_time_table = _time_table.lock().unwrap();
     *global_time_table = Some(time_table);
-    
-    let tt = global_time_table.as_ref().unwrap();
-    let event_count = tt.len();
-    
-    let min_timestamp = if event_count <= 128 {
-      tt[event_count - 1]
-    } else {
-      (128..event_count)
-        .map(|i| tt[i] - tt[i - 128])
-        .min()
-        .unwrap_or(9999999)
-    };
-    
-    let time_end = tt[event_count - 1];
-    let time_end_extend = time_end + (time_end as f32 / event_count as f32).ceil() as u64;
-    
-    setchunksize(min_timestamp / 128, time_end_extend, event_count as u64);
+
+    process_time_table(&global_time_table);
   }
 
   pub fn loadremotesignals(signals_data: Vec<u8>) {
@@ -283,18 +205,5 @@ impl SurferRemote {
         sendtransitiondatachunk(signalid, chunk_count, i, min, max, chunk);
       }
     }
-  }
-
-  pub fn loadremotechunk(chunk_type: u32, chunk_data: Vec<u8>, chunk_index: u32, total_chunks: u32) {
-    let chunk_type_enum = match chunk_type {
-      0 => ChunkType::Hierarchy,
-      1 => ChunkType::TimeTable,
-      2 => ChunkType::Signals,
-      _ => {
-        outputlog(&format!("Invalid chunk type: {}", chunk_type));
-        return;
-      }
-    };
-    Self::handle_chunk(chunk_type_enum, chunk_data, chunk_index, total_chunks);
   }
 }

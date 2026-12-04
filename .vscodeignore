@@ -1,6 +1,6 @@
 src/**
 target/**
-!target/wasm32-unknown-unknown/release/filehandler.wasm
+!target/wasm-bindgen/filehandler_bg.wasm
 readme_assets/**
 .vscode/**
 .gitignore

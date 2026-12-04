@@ -4,6 +4,7 @@
 
 - Added search buttons to scopes in netlist search to confine search
 - Fix wasm file descriptor glitch with multiple large FST files @heyfey
+- Migrate wasm from wit to wasm-bindgen
 
 ## 1.6.1 - 11/6/2026 - Latest Release
 

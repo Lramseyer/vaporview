@@ -1,71 +1,134 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Microsoft Corporation. All rights reserved.
- *  Licensed under the MIT License. See License.txt in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
-import { Connection, RAL, WasmContext, Memory, $imports, $exports } from '@vscode/wasm-component-model';
-import { filehandler } from '../wellen_parser/filehandler';
+/**
+ * Worker entry point (dist/worker.js).
+ *
+ * Receives RPC messages from the host (see wasm_rpc.ts) and dispatches them
+ * synchronously to the wasm-bindgen–generated module.  Import callbacks fired
+ * during WASM execution are posted back as 'ev' messages; the final result is
+ * posted as 'ok' or 'err'.  Because messages are FIFO, all events arrive at
+ * the host before the Promise for the triggering call resolves.
+ */
 import * as fs from 'fs';
 import { parentPort } from 'worker_threads';
 
-// Populated once WASM is instantiated; accessed lazily by fsreadptrLocal.
+// Populated once WASM is instantiated via the 'init' RPC call.
 let wasmMemory: WebAssembly.Memory | undefined;
 
-// File state — set by the 'setup-file' message before loadfile() is called.
-// Exactly one of these will be non-zero/defined per load:
-let localFd: number = 0;
+// File state — set by the 'setupFile' RPC call before loadfile() is called.
+let localFd: number         = 0;
 let localFileData: Uint8Array | undefined;
 
-// The single fs shim the Rust WasmFileReader calls. Runs entirely in this thread.
+// The single fs shim the Rust WasmFileReader calls.
 function fsreadptrLocal(fd: number, offset: bigint, ptr: number, length: number): number {
-	const byteOffset = Number(offset);
-	const memView   = new Uint8Array(wasmMemory!.buffer);
+  const byteOffset = Number(offset);
+  const memView    = new Uint8Array(wasmMemory!.buffer);
 
-	if (localFileData !== undefined) {
-		// Workspace path: serve from the in-memory buffer that was fetched on demand.
-		const available = Math.min(length, localFileData.byteLength - byteOffset);
-		if (available <= 0) { return 0; }
-		memView.set(localFileData.subarray(byteOffset, byteOffset + available), ptr);
-		return available;
-	}
+  if (localFileData !== undefined) {
+    const available = Math.min(length, localFileData.byteLength - byteOffset);
+    if (available <= 0) { return 0; }
+    memView.set(localFileData.subarray(byteOffset, byteOffset + available), ptr);
+    return available;
+  }
 
-	// Local file path: write directly from disk into WASM linear memory.
-	return fs.readSync(localFd || fd, memView, ptr, length, byteOffset);
+  // Local file: write directly from disk into WASM linear memory.
+  return fs.readSync(localFd || fd, memView, ptr, length, byteOffset);
 }
 
-async function main(): Promise<void> {
-	const connection = await Connection.createWorker(filehandler._);
+// ---------------------------------------------------------------------------
+// Set up the vaporviewHost global BEFORE initSync is called so the WASM
+// instantiation can resolve its imports.
+// ---------------------------------------------------------------------------
+(globalThis as unknown as Record<string, unknown>)['vaporviewHost'] = {
+  log: (msg: string) => {
+    parentPort!.postMessage({ k: 'ev', n: 'log', a: [msg] });
+  },
+  outputlog: (msg: string) => {
+    parentPort!.postMessage({ k: 'ev', n: 'outputlog', a: [msg] });
+  },
+  // fsreadptr is handled locally — no IPC round-trip.
+  fsreadptr: (fd: number, offset: bigint, ptr: number, length: number): number => {
+    return fsreadptrLocal(fd, offset, ptr, length);
+  },
+  setmetadata: (scopecount: number, varcount: number, timescale: number, timeunit: string) => {
+    parentPort!.postMessage({ k: 'ev', n: 'setmetadata', a: [scopecount, varcount, timescale, timeunit] });
+  },
+  setchunksize: (chunksize: bigint, timeend: bigint, timetablelength: bigint) => {
+    parentPort!.postMessage({ k: 'ev', n: 'setchunksize', a: [chunksize, timeend, timetablelength] });
+  },
+  sendtransitiondatachunk: (signalid: number, totalchunks: number, chunknum: number, min: number, max: number, data: string) => {
+    parentPort!.postMessage({ k: 'ev', n: 'sendtransitiondatachunk', a: [signalid, totalchunks, chunknum, min, max, data] });
+  },
+  sendenumdata: (name: string, data: string) => {
+    parentPort!.postMessage({ k: 'ev', n: 'sendenumdata', a: [name, data] });
+  },
+  sendcompressedtransitiondata: (signalid: number, signalwidth: number, totalchunks: number, chunknum: number, min: number, max: number, compresseddata: Uint8Array, originalsize: number) => {
+    // The Uint8Array is a view into WASM linear memory — slice it immediately
+    // before the call returns and WASM might reuse that region.
+    const copy = compresseddata.slice();
+    parentPort!.postMessage(
+      { k: 'ev', n: 'sendcompressedtransitiondata', a: [signalid, signalwidth, totalchunks, chunknum, min, max, copy, originalsize] },
+      [copy.buffer],
+    );
+  },
+};
 
-	parentPort!.on('message', async (message: any) => {
+// ---------------------------------------------------------------------------
+// wasm-bindgen glue module (resolved at bundle time by esbuild).
+// globalThis.vaporviewHost must be set before this is first used.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const wbg = require('../../target/wasm-bindgen/filehandler.js') as Record<string, (...args: unknown[]) => unknown>;
 
-		if (message.type === 'setup-file') {
-			localFd       = message.fd ?? 0;
-			// For workspace/virtual-FS files the main thread transfers the ArrayBuffer
-			// directly (zero-copy ownership transfer).  For local files, fd > 0 and
-			// data is undefined — reads go via fs.readSync using the fd param.
-			localFileData = message.data !== undefined ? new Uint8Array(message.data) : undefined;
-			return;
-		}
+// ---------------------------------------------------------------------------
+// RPC dispatch table
+// ---------------------------------------------------------------------------
+type RpcHandler = (...args: unknown[]) => unknown;
 
-		if (message.method === 'initializeWorker') {
-			const ctx     = new (WasmContext as any).Default(message.options);
-			const imports = ($imports as any).worker.create(connection, filehandler._, ctx);
+const handlers: Record<string, RpcHandler> = {
+  init: (module: unknown) => {
+    const out = wbg['initSync']({ module }) as { memory?: WebAssembly.Memory };
+    wasmMemory = out.memory;
+  },
 
-			imports['$root']['fsreadptr'] = fsreadptrLocal;
+  setupFile: (fd: unknown, data?: unknown) => {
+    localFd       = (fd as number) ?? 0;
+    localFileData = data !== undefined ? new Uint8Array(data as ArrayBuffer) : undefined;
+  },
 
-			try {
-				const instance = await RAL().WebAssembly.instantiate(message.module, imports);
-				wasmMemory     = (instance.exports as any).memory as WebAssembly.Memory;
-				ctx.initialize(new (Memory as any).Default(instance.exports));
-				($exports as any).worker.bind(connection, filehandler._, instance.exports, ctx);
-				(connection as any).postMessage({ method: 'reportResult', name: '$initializeWorker', result: 'success' });
-			} catch (error) {
-				(connection as any).postMessage({ method: 'reportResult', name: '$initializeWorker', error: String(error) });
-			}
-			return;
-		}
+  loadfile:   (size: unknown, fd: unknown, loadstatic: unknown, buffersize: unknown) =>
+                wbg['loadfile'](size as bigint, fd as number, loadstatic as boolean, buffersize as number),
+  readbody:   () => wbg['readbody'](),
+  unload:     () => wbg['unload'](),
 
-		(connection as any).handleMessage(message);
-	});
-}
+  getparametervalues: (signalidlist: unknown) => wbg['getparametervalues'](signalidlist as Uint32Array),
+  getchildren:        (id: unknown) => wbg['getchildren'](id as number),
+  getsignaldata:      (signalidlist: unknown) => wbg['getsignaldata'](signalidlist as Uint32Array),
+  getenumdata:        (netlistidlist: unknown) => wbg['getenumdata'](netlistidlist as Uint32Array),
+  getvaluesattime:    (time: unknown, paths: unknown) => wbg['getvaluesattime'](time as bigint, paths as string),
+  searchnetlist:      (searchquery: unknown, scopeid: unknown) => wbg['searchnetlist'](searchquery as string, scopeid as number),
+  loadremotedata:     (datatype: unknown, data: unknown) => wbg['loadremotedata'](datatype as number, data as Uint8Array),
+};
 
-main().catch(RAL().console.error);
+// ---------------------------------------------------------------------------
+// Message loop
+// ---------------------------------------------------------------------------
+parentPort!.on('message', (msg: unknown) => {
+  if (!msg || typeof msg !== 'object') { return; }
+  const m = msg as Record<string, unknown>;
+  if (m['k'] !== 'call') { return; }
+
+  const id      = m['id'] as number;
+  const method  = m['m']  as string;
+  const args    = m['a']  as unknown[];
+  const handler = handlers[method];
+
+  if (!handler) {
+    parentPort!.postMessage({ k: 'err', id, e: `Unknown method: ${method}` });
+    return;
+  }
+
+  try {
+    const result = handler(...args);
+    parentPort!.postMessage({ k: 'ok', id, v: result ?? null });
+  } catch (e: unknown) {
+    parentPort!.postMessage({ k: 'err', id, e: String(e) });
+  }
+});

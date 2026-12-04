@@ -189,29 +189,11 @@ export class WaveformDataManager {
   }
 
   updateEnumChunk(message: EnumDataChunk) {
-
-    const enumName = message.enumName;
-    if (this.enumTableTemp[enumName] === undefined || this.enumTableTemp[enumName].totalChunks === 0) {
-      this.enumTableTemp[enumName] = {
-        totalChunks: message.totalChunks,
-        chunkLoaded: new Array(message.totalChunks).fill(false),
-        chunkData:   new Array(message.totalChunks).fill(""),
-      };
-    }
-
-    this.enumTableTemp[enumName].chunkData[message.chunkNum]   = message.enumDataChunk;
-    this.enumTableTemp[enumName].chunkLoaded[message.chunkNum] = true;
-    const allChunksLoaded = this.enumTableTemp[enumName].chunkLoaded.every((chunk: boolean) => {return chunk;});
-
-    if (!allChunksLoaded) {return;}
-
-    const enumData = JSON.parse(this.enumTableTemp[enumName].chunkData.join(""));
+    this.updateEnum(message.enumName, JSON.parse(message.enumDataChunk));
 
     if (!this.requestActive) {
       vscodeWrapper.outputLog("Enum Request time: " + (Date.now() - this.requestStart) / 1000 + " seconds");
     }
-
-    this.updateEnum(enumName, enumData);
   }
 
   updateWaveformChunkCompressed(message: CompressedValueChangeDataChunk) {

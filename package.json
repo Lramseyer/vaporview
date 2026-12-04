@@ -1596,7 +1596,6 @@
   "dependencies": {
     "@js-temporal/polyfill": "^0.5.1",
     "@vscode/codicons": "0.0.35",
-    "@vscode/wasm-component-model": "1.0.2",
     "culori": "^4.0.2",
     "lz4js": "^0.2.0",
     "node-addon-api": "^8.3.1",
@@ -1621,8 +1620,8 @@
   },
   "scripts": {
     "build": "npm run compile",
-    "compile-wasm": "npm run generate:model && cargo build --target wasm32-unknown-unknown --release",
-    "generate:model": "wit2ts --outDir ./src/wellen_parser ./src/wellen_parser",
+    "compile-wasm": "cargo build --target wasm32-unknown-unknown --release && npm run generate:model",
+    "generate:model": "wasm-bindgen --target web --out-dir target/wasm-bindgen target/wasm32-unknown-unknown/release/filehandler.wasm",
     "compile-addon": "node-gyp rebuild",
     "compile": "npm run compile-wasm && npm run check-types && node esbuild.js",
     "compile-fsdb": "npm run compile-addon && npm run compile-wasm && npm run check-types && node esbuild.js",

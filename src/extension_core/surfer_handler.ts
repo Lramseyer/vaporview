@@ -3,7 +3,7 @@ import { Worker } from 'worker_threads';
 import type { EnumQueueEntry, SignalId, ValueChangeDataChunk, CompressedValueChangeDataChunk, EnumDataChunk, WaveformDumpMetadata } from '../common/types';
 
 import type { VaporviewDocumentDelegate } from './viewer_provider';
-import { filehandler } from '../wellen_parser/filehandler';
+import { createWorkerClient, type WasmApi, type WasmService } from './wasm_rpc';
 import { type NetlistItem, createScope, createVar } from './tree_view';
 import type { WaveformFileParser, NetlistSearchResult } from './document';
 import type { ValuesAtTimeResult } from '../../packages/vaporview-api/types';
@@ -16,7 +16,7 @@ export class SurferFormatHandler implements WaveformFileParser {
   private bearerToken?: string;
   private wasmWorker: Worker;
   private wasmModule: WebAssembly.Module;
-  private wasmApi: filehandler.Exports.Promisified | undefined;
+  private wasmApi: WasmApi | undefined;
 
   // Top level netlist items
   private netlistTop: NetlistItem[] = [];
@@ -67,23 +67,17 @@ export class SurferFormatHandler implements WaveformFileParser {
   }
 
   private async initWasmApi() {
-    this.wasmApi = await filehandler._.bind(this.service, this.wasmModule, this.wasmWorker);
+    const { api, fail } = createWorkerClient(this.wasmWorker, this.service);
+    this.wasmApi = api;
+    this.wasmWorker.on('error', fail);
+    this.wasmWorker.on('exit', (code: number) => fail(new Error(`Worker exited with code ${code}`)));
+    await this.wasmApi.init(this.wasmModule);
   }
 
   // WASM service callbacks
-  private readonly service: filehandler.Imports.Promisified = {
+  private readonly service: WasmService = {
     log: (msg: string) => { console.log(msg); },
     outputlog: (msg: string) => { this.providerDelegate.logOutputChannel(msg); },
-    // Remote server doesn't use direct file reads
-    fsreadptr: (_fd: number, _offset: bigint, _ptr: number, _length: number): number => {return 0;},
-    setscopetop: (name: string, id: number, tpe: string) => {
-      const scope = createScope(name, tpe, [], id, -1, this.uri);
-      this.netlistTop.push(scope);
-    },
-    setvartop: (name: string, id: number, signalid: number, tpe: string, encoding: string, width: number, msb: number, lsb: number, enumtype: string) => {
-      const varItem = createVar(name, "", tpe, encoding, [], id, signalid, width, msb, lsb, enumtype, false /*isFsdb*/, this.uri);
-      this.netlistTop.push(varItem);
-    },
     setmetadata: (scopecount: number, varcount: number, timescale: number, timeunit: string) => {
       this.metadata.scopeCount = scopecount;
       this.metadata.netlistIdCount = varcount;
@@ -107,13 +101,11 @@ export class SurferFormatHandler implements WaveformFileParser {
         max: max
       } as ValueChangeDataChunk);
     },
-    sendenumdata: (name: string, totalchunks: number, chunknum: number, data: string) => {
+    sendenumdata: (name: string, data: string) => {
       this.postMessageToWebview({
         command: 'update-enum-chunk',
         enumName: name,
         enumDataChunk: data,
-        totalChunks: totalchunks,
-        chunkNum: chunknum,
       } as EnumDataChunk);
     },
     sendcompressedtransitiondata: (signalid: number, signalwidth: number, totalchunks: number, chunknum: number, min: number, max: number, compresseddata: Uint8Array, originalsize: number) => {
@@ -140,19 +132,21 @@ export class SurferFormatHandler implements WaveformFileParser {
       cancellable: false
     }, async () => {
       try {
-        await loadRemoteHierarchy(this.serverUrl, this.wasmApi!, this.bearerToken);
+        await loadRemoteData(this.serverUrl, this.wasmApi!, RemoteDataType.Hierarchy, 'get_hierarchy', this.bearerToken);
       } catch (error) {
         this.providerDelegate.logOutputChannel("Failed to connect to remote server: " + error);
         throw error;
       }
     });
+
+    this.netlistTop = await this.getChildren(undefined);
     this.netlistSearchable = true;
   }
 
   async loadBody(): Promise<void> {
 
     try {
-      await loadRemoteTimeTable(this.serverUrl, this.wasmApi!, this.bearerToken);
+      await loadRemoteData(this.serverUrl, this.wasmApi!, RemoteDataType.TimeTable, 'get_time_table', this.bearerToken);
     } catch (error) {
       this.providerDelegate.logOutputChannel("Failed to connect to remote server: " + error);
       throw error;
@@ -193,42 +187,34 @@ export class SurferFormatHandler implements WaveformFileParser {
   }
 
   async getChildren(element: NetlistItem | undefined): Promise<NetlistItem[]> {
-    if (!element) { return this.netlistTop; }
     if (!this.wasmApi) { return []; }
-    if (element.children.length > 0) { return element.children; }
+    if (element && element.children.length > 0) { return element.children; }
+    if (!element && this.netlistTop.length > 0) { return this.netlistTop; }
+    
+    const topLevel   = element === undefined;
+    const scopeId    = topLevel ? -1 : element.netlistId;
+    const scopePath  = topLevel ? [] : element.scopePath.concat([element.name]); 
+    const children   = await this.wasmApi!.getchildren(scopeId);
+    const childItems = JSON.parse(children);
+    const result     = [];
 
-    const scopePath    = element.scopePath.concat([element.name]); 
-    let itemsRemaining = Infinity;
-    let startIndex     = 0;
-    let callLimit      = 255;
-    const result: NetlistItem[] = [];
+    const scopes: NetlistItem[] = childItems.scopes?.map((child: { name: string; type: string; id: number }) => {
+      return createScope(child.name, child.type, scopePath, child.id, -1, this.uri);
+    }) || [];
+    const vars: NetlistItem[] = childItems.vars?.map((child: { name: string; paramValue: string; type: string; encoding: string; netlistId: number; signalId: number; width: number; msb: number; lsb: number; enumType: string }) => {
+      return createVar(child.name, child.paramValue, child.type, child.encoding.split('(')[0], scopePath, child.netlistId, child.signalId, child.width, child.msb, child.lsb, child.enumType, false /*isFsdb*/, this.uri);
+    }) || [];
 
-    while (itemsRemaining > 0) {
-      const children   = await this.wasmApi!.getchildren(element.netlistId, startIndex);
-      const childItems = JSON.parse(children);
-      itemsRemaining   = childItems.remainingItems;
-      startIndex      += childItems.totalReturned;
-
-      const scopes: NetlistItem[] = childItems.scopes?.map((child: { name: string; type: string; id: number }) => {
-        return createScope(child.name, child.type, scopePath, child.id, -1, this.uri);
-      }) || [];
-      const vars: NetlistItem[] = childItems.vars?.map((child: { name: string; paramValue: string; type: string; encoding: string; netlistId: number; signalId: number; width: number; msb: number; lsb: number; enumType: string }) => {
-        return createVar(child.name, child.paramValue, child.type, child.encoding.split('(')[0], scopePath, child.netlistId, child.signalId, child.width, child.msb, child.lsb, child.enumType, false /*isFsdb*/, this.uri);
-      }) || [];
-
-      result.push(...scopes);
-      result.push(...vars);
-
-      callLimit--;
-      if (callLimit <= 0) {break;}
-    }
+    result.push(...scopes);
+    result.push(...vars);
 
     return result;
   }
 
   async getSignalData(signalIdList: SignalId[]): Promise<void> {
     try {
-      await loadRemoteSignals(this.serverUrl, this.wasmApi!, this.bearerToken, signalIdList);
+      const path = ['get_signals', ...signalIdList].join('/');
+      await loadRemoteData(this.serverUrl, this.wasmApi!, RemoteDataType.Signals, path, this.bearerToken);
     } catch (error) {
       this.providerDelegate.logOutputChannel("Failed to get signal data from remote server: " + error);
       // Send empty signal data for failed signals
@@ -286,83 +272,25 @@ export class SurferFormatHandler implements WaveformFileParser {
   }
 }
 
-// Chunk size for data transfer
-// Can't be too big or the wasm will crash
-const CHUNK_SIZE = 1024 * 32;
-
-enum ChunkType {
-    Hierarchy = 0,
-    TimeTable = 1,
-    Signals = 2,
+// Must match the data_type values in libsurfer.rs SurferRemote::loadremotedata
+enum RemoteDataType {
+  Hierarchy = 0,
+  TimeTable = 1,
+  Signals = 2,
+  Status = 3, // get_status has no real use in the extension but is here for completeness
 }
 
-async function sendDataInChunks(
-    data: Uint8Array,
-    sendChunkFn: (chunk: Uint8Array, chunkIndex: number, totalChunks: number) => void
-): Promise<void> {
-    const totalChunks = Math.ceil(data.length / CHUNK_SIZE);
-    
-    for (let i = 0; i < totalChunks; i++) {
-        const start = i * CHUNK_SIZE;
-        const end = Math.min(start + CHUNK_SIZE, data.length);
-        const chunk = data.slice(start, end);
-        
-        sendChunkFn(chunk, i, totalChunks);
-    }
-}
+// Fetches a surfer server route and hands the whole response body to the WASM parser.
+// Returns the remote filename for Status, and an empty string otherwise.
+async function loadRemoteData(server: string, wasmApi: WasmApi, dataType: RemoteDataType, path: string, bearerToken?: string): Promise<string> {
 
-async function httpFetch(server: string, path: string, bearerToken?: string): Promise<Response> {
-    const headers: Record<string, string> = {};
-    if (bearerToken) {
-        headers['Authorization'] = `Bearer ${bearerToken}`;
-    }
-    const response = await fetch(`${server}/${path}`, { headers });
-    if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-    }
-    return response;
-}
+  const headers: Record<string, string> = {};
+  if (bearerToken) {
+    headers['Authorization'] = `Bearer ${bearerToken}`;
+  }
+  const response = await fetch(`${server}/${path}`, { headers });
+  if (!response.ok) {throw new Error(`HTTP error! status: ${response.status}`);}
 
-// get_status does have real use in the extension but is here for completeness
-export async function loadRemoteStatus(server: string, wasmApi: filehandler.Exports | filehandler.Exports.Promisified, bearerToken?: string): Promise<string> {
-    const status = await httpFetch(server, 'get_status', bearerToken);
-    const statusText = await status.text();
-    const statusBytes = new TextEncoder().encode(statusText);
-    const ret = wasmApi.loadremotestatus(statusBytes);
-    return ret;
-}
-
-export async function loadRemoteHierarchy(server: string, wasmApi: filehandler.Exports | filehandler.Exports.Promisified, bearerToken?: string): Promise<void> {
-    const hierarchy = await httpFetch(server, 'get_hierarchy', bearerToken);
-    const hierarchyBytes = await hierarchy.arrayBuffer();
-    const hierarchyUint8Array = new Uint8Array(hierarchyBytes);
-    
-    await sendDataInChunks(hierarchyUint8Array, (chunk, chunkIndex, totalChunks) => {
-        wasmApi.loadremotechunk(ChunkType.Hierarchy, chunk, chunkIndex, totalChunks);
-    });
-    
-}
-
-export async function loadRemoteTimeTable(server: string, wasmApi: filehandler.Exports | filehandler.Exports.Promisified, bearerToken?: string): Promise<void> {
-    const timeTable = await httpFetch(server, 'get_time_table', bearerToken);
-    const timeTableBytes = await timeTable.arrayBuffer();
-    const timeTableUint8Array = new Uint8Array(timeTableBytes);
-    
-    await sendDataInChunks(timeTableUint8Array, (chunk, chunkIndex, totalChunks) => {
-        wasmApi.loadremotechunk(ChunkType.TimeTable, chunk, chunkIndex, totalChunks);
-    });
-}
-
-export async function loadRemoteSignals(server: string, wasmApi: filehandler.Exports | filehandler.Exports.Promisified, bearerToken?: string, signalIds?: number[]): Promise<void> {
-    let path = 'get_signals';
-    if (signalIds && signalIds.length > 0) {
-        path += '/' + signalIds.join('/');
-    }
-    const signals = await httpFetch(server, path, bearerToken);
-    const signalsBytes = await signals.arrayBuffer();
-    const signalsUint8Array = new Uint8Array(signalsBytes);
-    
-    await sendDataInChunks(signalsUint8Array, (chunk, chunkIndex, totalChunks) => {
-        wasmApi.loadremotechunk(ChunkType.Signals, chunk, chunkIndex, totalChunks);
-    });
+  const data = new Uint8Array(await response.arrayBuffer());
+  return wasmApi.loadremotedata(dataType, data);
 }

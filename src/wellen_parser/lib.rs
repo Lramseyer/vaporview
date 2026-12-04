@@ -1,12 +1,4 @@
-// Use a procedural macro to generate bindings for the world we specified in
-// `host.wit`
-
-wit_bindgen::generate!({
-  // the name of the world in the `*.wit` input file
-  world: "filehandler",
-  path: "src/wellen_parser",
-});
-
+use wasm_bindgen::prelude::*;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 //use std::result;
 use lazy_static::lazy_static;
@@ -21,6 +13,27 @@ use serde::Deserialize;
 
 mod libsurfer;
 
+#[wasm_bindgen]
+extern "C" {
+  #[wasm_bindgen(js_namespace = vaporviewHost)]
+  fn log(msg: &str);
+  #[wasm_bindgen(js_namespace = vaporviewHost)]
+  fn outputlog(msg: &str);
+  /// Raw-pointer import: ptr is a WASM linear-memory address; JS writes `length`
+  /// bytes there starting at file offset `offset` and returns bytes written.
+  #[wasm_bindgen(js_namespace = vaporviewHost)]
+  fn fsreadptr(fd: u32, offset: u64, ptr: u32, length: u32) -> u32;
+  #[wasm_bindgen(js_namespace = vaporviewHost)]
+  fn setmetadata(scopecount: u32, varcount: u32, timescale: u32, timeunit: &str);
+  #[wasm_bindgen(js_namespace = vaporviewHost)]
+  fn setchunksize(chunksize: u64, timeend: u64, timetablelength: u64);
+  #[wasm_bindgen(js_namespace = vaporviewHost)]
+  fn sendtransitiondatachunk(signalid: u32, totalchunks: u32, chunknum: u32, min: f64, max: f64, data: &str);
+  #[wasm_bindgen(js_namespace = vaporviewHost)]
+  fn sendenumdata(name: &str, data: &str);
+  #[wasm_bindgen(js_namespace = vaporviewHost)]
+  fn sendcompressedtransitiondata(signalid: u32, signalwidth: u32, totalchunks: u32, chunknum: u32, min: f64, max: f64, compresseddata: &[u8], originalsize: u32);
+}
 
 #[derive(Deserialize, Debug)]
 pub struct SurferStatus {
@@ -54,10 +67,6 @@ lazy_static! {
   static ref _signal_source: Mutex<Option<SignalSource>> = Mutex::new(None);
   static ref _param_table: Mutex<Option<Vec<(u32, String)>>> = Mutex::new(None);
   static ref _param_id_list: Mutex<Option<Vec<SignalRef>>> = Mutex::new(None);
-  
-  // Chunked data reassembly
-  static ref _chunks: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-  static ref _total_chunks: Mutex<u32> = Mutex::new(0);
 }
 
 struct WasmFileReader {
@@ -183,19 +192,6 @@ fn get_parameter_value(signalid: u32) -> Option<String> {
   None
 }
 
-
-fn send_enum_data(name: &str, values: &str) {
-  let max_return_length = 65000;
-  let result_length = values.len();
-  let chunk_count = (result_length as f32 / max_return_length as f32).ceil() as u32;
-  for i in 0..chunk_count {
-    let start = i * max_return_length;
-    let end = std::cmp::min((i + 1) * max_return_length, result_length as u32);
-    let chunk = &values[start as usize..end as usize];
-    sendenumdata(name, chunk_count, i, chunk);
-  }
-}
-
 fn parse_value_change_data_json(signal: &Signal, time_index: &[u32], signalid: u32) {
   let global_time_table = _time_table.lock().unwrap();
   let time_table = global_time_table.as_ref().unwrap();
@@ -280,7 +276,7 @@ fn parse_value_change_data_lz4(signal: &Signal, time_index: &[u32], signalid: u3
   }) {
     Ok(compressed_data) => {
 
-      let max_chunk_size = 65000;
+      let max_chunk_size = 256 * 1024;
       let compressed_length = compressed_data.len();
       let chunk_count_float = (compressed_length as f32) / (max_chunk_size as f32);
       let chunk_count = chunk_count_float.ceil() as u32;
@@ -485,19 +481,13 @@ fn search<'h>(
   }
 }
 
-struct Filecontext;
-
-impl Guest for Filecontext {
-
-  fn loadremotestatus(status_data: Vec<u8>) -> String {
-    libsurfer::SurferRemote::loadremotestatus(status_data)
+#[wasm_bindgen]
+pub fn loadremotedata(data_type: u32, data: Vec<u8>) -> String {
+    libsurfer::SurferRemote::loadremotedata(data_type, data)
   }
 
-  fn loadremotechunk(chunk_type: u32, chunk_data: Vec<u8>, chunk_index: u32, total_chunks: u32) {
-    libsurfer::SurferRemote::loadremotechunk(chunk_type, chunk_data, chunk_index, total_chunks);
-  }
-
-  fn loadfile(size: u64, fd: u32, loadstatic: bool, buffersize: u32) {
+#[wasm_bindgen]
+pub fn loadfile(size: u64, fd: u32, loadstatic: bool, buffersize: u32) {
 
     //log(&format!("Loading file from bytes: {:?}", size));
 
@@ -556,7 +546,10 @@ impl Guest for Filecontext {
     //log(&format!("Done loading File"));
 
     let hierarchy = global_hierarchy.as_ref().unwrap();
+    process_hierarchy(hierarchy);
+  }
 
+  fn process_hierarchy(hierarchy: &Hierarchy) {
     // Get Parameter Signal IDs
     let mut global_param_id_list = _param_id_list.lock().unwrap();
     let signal_list = hierarchy.all_vars()
@@ -590,20 +583,12 @@ impl Guest for Filecontext {
       Some(scale) => scale.factor,
       None => 1,
     } as u32;
+
     setmetadata(scope_count, var_count, time_scale, time_unit.as_str());
-
-    for s in hierarchy.scopes() {
-      let scope_data = get_scope_data(&hierarchy, s);
-      setscopetop(&scope_data.name, scope_data.id, &scope_data.tpe);
-    }
-
-    for v in hierarchy.vars() {
-      let var_data = get_var_data(&hierarchy, v);
-      setvartop(&var_data.name, var_data.id, var_data.signal_id, &var_data.var_type, &var_data.encoding, var_data.width, var_data.msb, var_data.lsb, &var_data.enum_name);
-    }
   }
 
-  fn readbody() {
+#[wasm_bindgen]
+pub fn readbody() {
 
     //log(&format!("Reading body..."));
 
@@ -640,11 +625,17 @@ impl Guest for Filecontext {
       }
     }
 
+    // unload _body
+    *global_body = ReadBodyEnum::None;
     let global_file_format = _file_format.lock().unwrap();
     if *global_file_format != FileFormat::Fst {
       load_parameters_and_signals(Vec::new(), hierarchy, &mut global_signal_source.as_mut().unwrap());
     }
 
+    process_time_table(&global_time_table);
+  }
+
+fn process_time_table(global_time_table: &Option<Vec<u64>>) {
     let time_table = global_time_table.as_ref().unwrap();
     let mut min_timestamp = 9999999;
     let event_count = time_table.len();
@@ -665,12 +656,10 @@ impl Guest for Filecontext {
     // convert time_table_length to string with commas
 
     setchunksize(min_timestamp / 128, time_end_extend, time_table_length as u64);
+}
 
-    // unload _body
-    *global_body = ReadBodyEnum::None;
-  }
-
-  fn getparametervalues(signalidlist: Vec<u32>) -> String {
+#[wasm_bindgen]
+pub fn getparametervalues(signalidlist: Vec<u32>) -> String {
     let mut result: Vec<(u32, String)> = Vec::new();
     signalidlist.iter().for_each(|signalid| {
       let param_value = get_parameter_value(*signalid);
@@ -684,56 +673,43 @@ impl Guest for Filecontext {
     return result_string.unwrap_or("[]".to_string());
   }
 
-  // returns a JSON string of the children of the given path
-  // Since WASM is limited to 64K memory, we need to limit the return size
-  // and allow the function to be called multiple times to get all the data
-  fn getchildren(id: u32, startindex: u32) -> String {
+#[wasm_bindgen]
+pub fn getchildren(id: i32) -> String {
 
     let global_hierarchy = _hierarchy.lock().unwrap();
     let hierarchy = global_hierarchy.as_ref().unwrap();
+    let child_scopes: Vec<ScopeRef>;
+    let child_vars: Vec<VarRef>;
 
-    let parent_scope;
-    let parent = ScopeRef::from_index(id as usize);
-    match parent {
-      Some(parent_ref) => {parent_scope = hierarchy.index(parent_ref);},
-      None => {outputlog(&format!("No scopes found")); return "{\"scopes\": [], \"vars\": []}".to_string();}
+    if id > 0 {
+      let parent_scope;
+      let parent = ScopeRef::from_index(id as usize);
+      match parent {
+        Some(parent_ref) => {parent_scope = hierarchy.index(parent_ref);},
+        None => {outputlog(&format!("No scopes found")); return "{\"scopes\": [], \"vars\": []}".to_string();}
+      }
+
+      child_scopes = parent_scope.scopes(&hierarchy).collect();
+      child_vars = parent_scope.vars(&hierarchy).collect();
+    } else {
+      child_scopes = hierarchy.scopes().collect();
+      child_vars = hierarchy.vars().collect();
     }
 
     //log(&format!("Parent Scope: {:?}", parent));
 
-    let max_return_length = 65000;
     let mut result = String::from("{\"scopes\": [");
-    let mut index = 0;
-    let mut return_length = result.len() as u32;
     let mut child_scopes_string: Vec<String> = Vec::new();
-    let mut items_returned = 0;
-    let child_scopes = parent_scope.scopes(&hierarchy);
-    let mut total_scopes = 0;
+    let mut child_vars_string: Vec<String> = Vec::new();
 
     for s in child_scopes {
-      total_scopes += 1;
-      if (index < startindex) || (return_length > max_return_length) {index+=1; continue;}
-      index+=1;
 
       let scope_data = get_scope_data(&hierarchy, s);
       let scope_string = format!("{{\"name\": {:?},\"id\": {:?},\"type\": {:?}}}", scope_data.name, scope_data.id, scope_data.tpe);
-
-      items_returned += 1;
-      return_length += (scope_string.len() as u32) + 1;
       child_scopes_string.push(scope_string);
     }
 
-    result.push_str(&child_scopes_string.join(","));
-    result.push_str("], \"vars\": [");
-
-    let child_vars = parent_scope.vars(&hierarchy);
-    let mut child_vars_string: Vec<String> = Vec::new();
-    let mut total_vars = 0;
-
     for v in child_vars {
-      total_vars += 1;
-      if (index < startindex) || (return_length > max_return_length) {index+=1; continue;}
-      index+=1;
 
       let var_data = get_var_data(&hierarchy, v);
       let param_value = match &var_data.param_value {
@@ -741,21 +717,19 @@ impl Guest for Filecontext {
         None => "".to_string(),
       };
       let var_string = format!("{{\"name\": {:?},\"netlistId\": {:?},\"signalId\": {:?},\"type\": {:?},\"encoding\": {:?}, \"width\": {:?}, \"msb\": {:?}, \"lsb\": {:?}, \"enumType\": {:?}, \"paramValue\": {:?}}}", var_data.name, var_data.id, var_data.signal_id, var_data.var_type, var_data.encoding, var_data.width, var_data.msb, var_data.lsb, var_data.enum_name, param_value);
-
-      items_returned += 1;
-      return_length += (var_string.len() as u32) + 1;
       child_vars_string.push(var_string);
     }
 
-    let total_items = total_scopes + total_vars;
-    let remaining_items = total_items - (items_returned + startindex);
-
+    result.push_str(&child_scopes_string.join(","));
+    result.push_str("], \"vars\": [");
     result.push_str(&child_vars_string.join(","));
-    result.push_str(format!("],\"totalReturned\": {:?},\"remainingItems\": {:?}}}", items_returned, remaining_items).as_str());
+    result.push_str(format!("]}}").as_str());
+
     result
   }
 
-  fn getsignaldata(signalidlist: Vec<u32>) {
+#[wasm_bindgen]
+pub fn getsignaldata(signalidlist: Vec<u32>) {
     //log(&format!("Getting signal data for signal: {:?}", signalid));
 
     let global_param_id_list = _param_id_list.lock().unwrap();
@@ -824,7 +798,8 @@ impl Guest for Filecontext {
 
   }
 
-  fn getenumdata(netlistidlist: Vec<u32>) {
+#[wasm_bindgen]
+pub fn getenumdata(netlistidlist: Vec<u32>) {
     let global_hierarchy = _hierarchy.lock().unwrap();
     let hierarchy = global_hierarchy.as_ref().unwrap();
 
@@ -842,7 +817,7 @@ impl Guest for Filecontext {
               let values = data.1;
               serde_json::to_string(&values).map_or_else(
                 |err| {outputlog(&format!("Error serializing enum values for {}: {:?}", name, err));},
-                |json| {send_enum_data(&name, &json);}
+                |json| {sendenumdata(&name, &json);}
               );
             },
             None => {return;}
@@ -854,7 +829,8 @@ impl Guest for Filecontext {
     });
   }
 
-  fn getvaluesattime(time: u64, paths: String) -> String {
+#[wasm_bindgen]
+pub fn getvaluesattime(time: u64, paths: String) -> String {
 
     let mut global_signal_source = _signal_source.lock().unwrap();
     let signal_source = global_signal_source.as_mut().unwrap();
@@ -929,8 +905,6 @@ impl Guest for Filecontext {
           result.push_str(&format!("{{\"instancePath\": {:?}, \"value\": {:?}}},", path, v));
         }
       });
-
-      // Send the data in chunks
     });
     
     if result.len() > 1 {result.pop();}
@@ -939,7 +913,8 @@ impl Guest for Filecontext {
 
   }
 
-  fn searchnetlist(searchquery: String, scopeid: u32) -> String {
+#[wasm_bindgen]
+pub fn searchnetlist(searchquery: String, scopeid: u32) -> String {
     let global_hierarchy = _hierarchy.lock().unwrap();
     let hierarchy = global_hierarchy.as_ref().unwrap();
     let empty_result = "{\"totalResults\":0,\"searchResults\":[]}".to_string();
@@ -985,7 +960,8 @@ impl Guest for Filecontext {
     serde_json::to_string(&result).unwrap_or_else(|_| empty_result)
   }
 
-  fn unload() {
+#[wasm_bindgen]
+pub fn unload() {
     let mut global_signal_source = _signal_source.lock().unwrap();
     let mut global_time_table = _time_table.lock().unwrap();
     let mut global_body = _body.lock().unwrap();
@@ -1002,7 +978,3 @@ impl Guest for Filecontext {
     *global_param_table = None;
     *global_param_id_list = None;
   }
-}
-
-// Export the Filecontext to the extension code.
-export!(Filecontext);

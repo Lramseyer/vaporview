@@ -21,7 +21,7 @@ import type {
 export async function activate(context: vscode.ExtensionContext): Promise<VaporviewApi> {
 
   // Load the Wasm module
-  const binaryFile = vscode.Uri.joinPath(context.extensionUri, 'target', 'wasm32-unknown-unknown', 'release', 'filehandler.wasm');
+  const binaryFile = vscode.Uri.joinPath(context.extensionUri, 'target', 'wasm-bindgen', 'filehandler_bg.wasm');
   const binaryData = await vscode.workspace.fs.readFile(binaryFile);
   const wasmModule = await WebAssembly.compile(new Uint8Array(binaryData));
 

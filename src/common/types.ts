@@ -216,8 +216,6 @@ export type EnumDataChunk = {
   command: 'update-enum-chunk';
   enumName: string;
   enumDataChunk: string;
-  totalChunks: number;
-  chunkNum: number;
 };
 
 export type ValueChangeDataChunk = {

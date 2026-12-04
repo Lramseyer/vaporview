@@ -5,7 +5,7 @@ import * as fs from 'fs';
 
 import type { EnumQueueEntry, SignalId, ValueChangeDataChunk, CompressedValueChangeDataChunk, EnumDataChunk, WaveformDumpMetadata } from '../common/types';
 import type { VaporviewDocumentDelegate } from './viewer_provider';
-import { filehandler } from '../wellen_parser/filehandler';
+import { createWorkerClient, type WasmApi, type WasmService } from './wasm_rpc';
 import { type NetlistItem, createScope, createVar } from './tree_view';
 import type { WaveformFileParser, NetlistSearchResult } from './document';
 import type { ValuesAtTimeResult } from '../../packages/vaporview-api/types';
@@ -94,7 +94,7 @@ export class WasmFormatHandler implements WaveformFileParser {
   private fileReader: fsWrapper;
   private wasmWorker: Worker;
   private wasmModule: WebAssembly.Module;
-  private wasmApi: filehandler.Exports.Promisified | undefined;
+  private wasmApi: WasmApi | undefined;
   private parametersLoaded: boolean = false;
 
   // Top level netlist items
@@ -145,24 +145,17 @@ export class WasmFormatHandler implements WaveformFileParser {
   }
 
   private async initWasmApi() {
-    this.wasmApi = await filehandler._.bind(this.service, this.wasmModule, this.wasmWorker);
+    const { api, fail } = createWorkerClient(this.wasmWorker, this.service);
+    this.wasmApi = api;
+    this.wasmWorker.on('error', fail);
+    this.wasmWorker.on('exit', (code: number) => fail(new Error(`Worker exited with code ${code}`)));
+    await this.wasmApi.init(this.wasmModule);
   }
 
   // WASM service callbacks
-  private readonly service: filehandler.Imports.Promisified = {
+  private readonly service: WasmService = {
     log: (msg: string) => { console.log(msg); },
     outputlog: (msg: string) => { this.providerDelegate.logOutputChannel(msg); },
-    // fsreadptr is handled entirely inside worker.ts (Worker-local shim).
-    // This stub satisfies the TypeScript interface; it is never dispatched here.
-    fsreadptr: (_fd: number, _offset: bigint, _ptr: number, _length: number): number => {return 0;},
-    setscopetop: (name: string, id: number, tpe: string) => {
-      const scope = createScope(name, tpe, [], id, -1, this.uri);
-      this.netlistTop.push(scope);
-    },
-    setvartop: (name: string, id: number, signalid: number, tpe: string, encoding: string, width: number, msb: number, lsb: number, enumtype: string) => {
-      const varItem = createVar(name, "", tpe, encoding, [], id, signalid, width, msb, lsb, enumtype, false /*isFsdb*/, this.uri);
-      this.netlistTop.push(varItem);
-    },
     setmetadata: (scopecount: number, varcount: number, timescale: number, timeunit: string) => {
       this.metadata.scopeCount = scopecount;
       this.metadata.netlistIdCount = varcount;
@@ -186,13 +179,11 @@ export class WasmFormatHandler implements WaveformFileParser {
         max: max
       } as ValueChangeDataChunk);
     },
-    sendenumdata: (name: string, totalchunks: number, chunknum: number, data: string) => {
+    sendenumdata: (name: string, data: string) => {
       this.postMessageToWebview({
         command: 'update-enum-chunk',
         enumName: name,
         enumDataChunk: data,
-        totalChunks: totalchunks,
-        chunkNum: chunknum,
       } as EnumDataChunk);
     },
     sendcompressedtransitiondata: (signalid: number, signalwidth: number, totalchunks: number, chunknum: number, min: number, max: number, compresseddata: Uint8Array, originalsize: number) => {
@@ -215,15 +206,12 @@ export class WasmFormatHandler implements WaveformFileParser {
     await this.fileReader.loadFile(this.uri, this.fileType);
 
     if (this.fileReader.type === 'nodeFs') {
-      this.wasmWorker.postMessage({ type: 'setup-file', fd: this.fileReader.fd });
+      await this.wasmApi!.setupFile(this.fileReader.fd);
     } else {
       // Workspace / virtual-FS path.
-      // vscode.workspace.fs.readFile() already put the file into a plain ArrayBuffer.
-      // Transfer ownership directly to the Worker — zero extra copies.
-      // After postMessage the buffer is detached here, which is fine: all subsequent
-      // reads go through the Worker's fsreadptrLocal anyway.
+      // Transfer ownership of the ArrayBuffer to the worker — zero extra copies.
       const buf = this.fileReader.fileData!.buffer as ArrayBuffer;
-      this.wasmWorker.postMessage({ type: 'setup-file', fd: 0, data: buf }, [buf]);
+      await this.wasmApi!.setupFile(0, buf);
     }
 
     if (this.fileType === 'fst' && this.fileReader.loadStatic === false) {
@@ -240,6 +228,8 @@ export class WasmFormatHandler implements WaveformFileParser {
     }, async () => {
       await this.wasmApi!.loadfile(BigInt(this.fileReader.fileSize), this.fileReader.fd, this.fileReader.loadStatic, this.fileReader.bufferSize);
     });
+
+    this.netlistTop = await this.getChildren(undefined);
     this.netlistSearchable = true;
   }
 
@@ -293,35 +283,26 @@ export class WasmFormatHandler implements WaveformFileParser {
   }
 
   async getChildren(element: NetlistItem | undefined): Promise<NetlistItem[]> {
-    if (!element) { return this.netlistTop; }
     if (!this.wasmApi) { return []; }
-    if (element.children.length > 0) { return element.children; }
+    if (element && element.children.length > 0) { return element.children; }
+    if (!element && this.netlistTop.length > 0) { return this.netlistTop; }
+    
+    const topLevel   = element === undefined;
+    const scopeId    = topLevel ? -1 : element.netlistId;
+    const scopePath  = topLevel ? [] : element.scopePath.concat([element.name]); 
+    const children   = await this.wasmApi!.getchildren(scopeId);
+    const childItems = JSON.parse(children);
+    const result     = [];
 
-    const scopePath    = element.scopePath.concat([element.name]); 
-    let itemsRemaining = Infinity;
-    let startIndex     = 0;
-    let callLimit      = 255;
-    const result: NetlistItem[] = [];
+    const scopes: NetlistItem[] = childItems.scopes?.map((child: { name: string; type: string; id: number }) => {
+      return createScope(child.name, child.type, scopePath, child.id, -1, this.uri);
+    }) || [];
+    const vars: NetlistItem[] = childItems.vars?.map((child: { name: string; paramValue: string; type: string; encoding: string; netlistId: number; signalId: number; width: number; msb: number; lsb: number; enumType: string }) => {
+      return createVar(child.name, child.paramValue, child.type, child.encoding.split('(')[0], scopePath, child.netlistId, child.signalId, child.width, child.msb, child.lsb, child.enumType, false /*isFsdb*/, this.uri);
+    }) || [];
 
-    while (itemsRemaining > 0) {
-      const children   = await this.wasmApi!.getchildren(element.netlistId, startIndex);
-      const childItems = JSON.parse(children);
-      itemsRemaining   = childItems.remainingItems;
-      startIndex      += childItems.totalReturned;
-
-      const scopes: NetlistItem[] = childItems.scopes?.map((child: { name: string; type: string; id: number }) => {
-        return createScope(child.name, child.type, scopePath, child.id, -1, this.uri);
-      }) || [];
-      const vars: NetlistItem[] = childItems.vars?.map((child: { name: string; paramValue: string; type: string; encoding: string; netlistId: number; signalId: number; width: number; msb: number; lsb: number; enumType: string }) => {
-        return createVar(child.name, child.paramValue, child.type, child.encoding.split('(')[0], scopePath, child.netlistId, child.signalId, child.width, child.msb, child.lsb, child.enumType, false /*isFsdb*/, this.uri);
-      }) || [];
-
-      result.push(...scopes);
-      result.push(...vars);
-
-      callLimit--;
-      if (callLimit <= 0) {break;}
-    }
+    result.push(...scopes);
+    result.push(...vars);
 
     return result;
   }

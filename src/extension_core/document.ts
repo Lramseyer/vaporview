@@ -870,7 +870,7 @@ export class NetlistSearchQuickPick {
   private readonly searchButton = {
     iconPath: new vscode.ThemeIcon("search"),
     tooltip: "Search Scope"
-  }
+  };
 
   constructor() {
     this.quickPick = vscode.window.createQuickPick<NetlistQuickPickItem>();
@@ -881,7 +881,7 @@ export class NetlistSearchQuickPick {
 
     this.quickPick.onDidChangeValue((value) => this.applyFilter(value));
     this.quickPick.onDidAccept(() => this.onAccept());
-    this.quickPick.onDidTriggerItemButton((e) => this.onButton(e))
+    this.quickPick.onDidTriggerItemButton((e) => this.onButton(e));
   }
 
   public show(document: VaporviewDocument, scopeId: number | undefined) {

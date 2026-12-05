@@ -5,10 +5,131 @@ import * as fs from 'fs';
 
 import type { EnumQueueEntry, SignalId, ValueChangeDataChunk, CompressedValueChangeDataChunk, EnumDataChunk, WaveformDumpMetadata } from '../common/types';
 import type { VaporviewDocumentDelegate } from './viewer_provider';
-import { createWorkerClient, type WasmApi, type WasmService } from './wasm_rpc';
 import { type NetlistItem, createScope, createVar } from './tree_view';
 import type { WaveformFileParser, NetlistSearchResult } from './document';
 import type { ValuesAtTimeResult } from '../../packages/vaporview-api/types';
+
+/**
+ * Single-channel worker RPC for the wasm-bindgen filehandler module.
+ *
+ * Protocol (all messages are plain JS objects):
+ *   host → worker  { k: 'call', id: number, m: string, a: unknown[] }
+ *   worker → host  { k: 'ev',  n: string, a: unknown[] }   (import callback fired during a call)
+ *   worker → host  { k: 'ok',  id: number, v: unknown }    (call succeeded)
+ *   worker → host  { k: 'err', id: number, e: string }     (call threw)
+ *
+ * Because the worker runs every call synchronously and posts all events before
+ * posting the ok/err reply, the host's message handler sees events in FIFO order
+ * and always processes them before resolving the call promise.  This guarantees
+ * that import callbacks (setscopetop, sendtransitiondatachunk, …) are delivered
+ * to the service object before the await that triggered the call resumes.
+ */
+
+/** Every import that the WASM module may call back into the host. */
+export interface WasmService {
+  log: (msg: string) => void;
+  outputlog: (msg: string) => void;
+  setmetadata: (scopecount: number, varcount: number, timescale: number, timeunit: string) => void;
+  setchunksize: (chunksize: bigint, timeend: bigint, timetablelength: bigint) => void;
+  sendtransitiondatachunk: (signalid: number, totalchunks: number, chunknum: number, min: number, max: number, data: string) => void;
+  sendenumdata: (name: string, data: string) => void;
+  sendcompressedtransitiondata: (signalid: number, signalwidth: number, totalchunks: number, chunknum: number, min: number, max: number, compresseddata: Uint8Array, originalsize: number) => void;
+}
+
+/** Every export the host may call on the WASM module (all become async over RPC). */
+export interface WasmApi {
+  /** Instantiate the WASM module in the worker; must be called first. */
+  init(module: WebAssembly.Module): Promise<void>;
+  /** Set up the file descriptor / in-memory buffer before loadfile. */
+  setupFile(fd: number, data?: ArrayBuffer): Promise<void>;
+
+  loadfile(size: bigint, fd: number, loadstatic: boolean, buffersize: number): Promise<string>;
+  readbody(): Promise<void>;
+  unload(): Promise<void>;
+  getparametervalues(signalidlist: Uint32Array): Promise<string>;
+  getchildren(id: number): Promise<string>;
+  getsignaldata(signalidlist: Uint32Array): Promise<void>;
+  getenumdata(netlistidlist: Uint32Array): Promise<void>;
+  getvaluesattime(time: bigint, paths: string): Promise<string>;
+  searchnetlist(searchquery: string, scopeid: number): Promise<string>;
+  loadremotedata(datatype: number, data: Uint8Array): Promise<string>;
+}
+
+// ---------------------------------------------------------------------------
+// Host-side client factory
+// ---------------------------------------------------------------------------
+
+export interface WorkerClient {
+  api: WasmApi;
+  /** Reject all pending and future calls with the given error (wire to worker 'error'/'exit'). */
+  fail: (err: unknown) => void;
+}
+
+export function createWorkerClient(worker: Worker, service: WasmService): WorkerClient {
+  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+  let nextId   = 1;
+  let failure: unknown = null;
+
+  worker.on('message', (msg: unknown) => {
+    if (!msg || typeof msg !== 'object') { return; }
+    const m = msg as Record<string, unknown>;
+
+    if (m['k'] === 'ev') {
+      // Synchronously deliver the import callback to the service object.
+      const name = m['n'] as string;
+      const args = m['a'] as unknown[];
+      const fn   = (service as unknown as Record<string, unknown>)[name];
+      if (typeof fn === 'function') { (fn as (...a: unknown[]) => void)(...args); }
+
+    } else if (m['k'] === 'ok') {
+      const entry = pending.get(m['id'] as number);
+      if (entry) { pending.delete(m['id'] as number); entry.resolve(m['v']); }
+
+    } else if (m['k'] === 'err') {
+      const entry = pending.get(m['id'] as number);
+      if (entry) { pending.delete(m['id'] as number); entry.reject(new Error(m['e'] as string)); }
+    }
+  });
+
+  const fail = (err: unknown): void => {
+    failure = err;
+    for (const entry of pending.values()) { entry.reject(err); }
+    pending.clear();
+  };
+
+  /**
+   * Build the transfer list for a call: collect any top-level ArrayBuffers in
+   * the args array (supports the setup-file ArrayBuffer transfer).
+   */
+  const getTransfers = (args: unknown[]): ArrayBuffer[] => {
+    const transfers: ArrayBuffer[] = [];
+    for (const a of args) {
+      if (a instanceof ArrayBuffer) { transfers.push(a); }
+    }
+    return transfers;
+  };
+
+  // A Proxy object that turns every property access into an async RPC call.
+  const api = new Proxy({} as WasmApi, {
+    get(_target, prop: string) {
+      // Must NOT be thenable — returning undefined for 'then' prevents Promise
+      // resolution from treating this object as a Promise.
+      if (prop === 'then') { return undefined; }
+
+      return (...args: unknown[]): Promise<unknown> => {
+        if (failure !== null) { return Promise.reject(failure); }
+        return new Promise<unknown>((resolve, reject) => {
+          const id = nextId++;
+          pending.set(id, { resolve, reject });
+          const transfers = getTransfers(args);
+          worker.postMessage({ k: 'call', id, m: prop, a: args }, transfers);
+        });
+      };
+    },
+  });
+
+  return { api, fail };
+}
 
 // #region fsWrapper
 interface fsWrapper {
@@ -86,12 +207,145 @@ export const getFsWrapper = async (uri: vscode.Uri): Promise<fsWrapper> => {
   return createWorkspaceFsWrapper();
 };
 
+// #region WaveformSource
+// The parts of loading that differ between a local/virtual file and a remote surfer server.
+// Everything else (worker, RPC, netlist, parameters, search) is shared in WasmFormatHandler.
+type LogFn = (message: string) => void;
+
+export interface WaveformSource {
+  loadNetlist(wasmApi: WasmApi, uri: vscode.Uri, logOutputChannel: LogFn): Promise<void>;
+  loadBody(wasmApi: WasmApi, uri: vscode.Uri, logOutputChannel: LogFn): Promise<boolean>;
+  getSignalData(wasmApi: WasmApi, signalIdList: SignalId[], logOutputChannel: LogFn): Promise<void>;
+  close(): void | Promise<void>;
+}
+
+// #region LocalFileSource
+export class LocalFileSource implements WaveformSource {
+
+  constructor(
+    private fileType: string,
+    private fileReader: fsWrapper
+  ) {}
+  static async create(uri: vscode.Uri, fileType: string): Promise<LocalFileSource> {
+    return new LocalFileSource(fileType, await getFsWrapper(uri));
+  }
+
+  async loadNetlist(wasmApi: WasmApi, uri: vscode.Uri, logOutputChannel: LogFn): Promise<void> {
+    logOutputChannel("Using " + this.fileReader.type + " - Loading " + this.fileType + " file: " + uri.fsPath);
+    await this.fileReader.loadFile(uri, this.fileType);
+
+    if (this.fileReader.type === 'nodeFs') {
+      await wasmApi.setupFile(this.fileReader.fd);
+    } else {
+      // Workspace / virtual-FS path.
+      // Transfer ownership of the ArrayBuffer to the worker — zero extra copies.
+      const buf = this.fileReader.fileData!.buffer as ArrayBuffer;
+      await wasmApi.setupFile(0, buf);
+    }
+
+    if (this.fileType === 'fst' && this.fileReader.loadStatic === false) {
+      const fstMaxStaticLoadSize = vscode.workspace.getConfiguration('vaporview').get('fstMaxStaticLoadSize');
+      logOutputChannel(
+        uri.fsPath + ' is larger than the max static load size of ' + fstMaxStaticLoadSize +
+        ' MB. File will be loaded dynamically. Configure max load size in the settings menu');
+    }
+
+    await vscode.window.withProgress({
+      location: vscode.ProgressLocation.Notification,
+      title: "Parsing Netlist for " + uri.fsPath,
+      cancellable: false
+    }, async () => {
+      await wasmApi.loadfile(BigInt(this.fileReader.fileSize), this.fileReader.fd, this.fileReader.loadStatic, this.fileReader.bufferSize);
+    });
+  }
+
+  async loadBody(wasmApi: WasmApi, uri: vscode.Uri): Promise<boolean> {
+    if (this.fileType === 'vcd') {
+      await vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification,
+        title: "Parsing Waveforms for " + uri.fsPath,
+        cancellable: false
+      }, async () => {
+        await wasmApi.readbody();
+      });
+    } else {
+      await wasmApi.readbody();
+    }
+    return this.fileType !== 'fst';
+  }
+
+  async getSignalData(wasmApi: WasmApi, signalIdList: SignalId[]): Promise<void> {
+    wasmApi.getsignaldata(new Uint32Array(signalIdList));
+  }
+
+  close(): void | Promise<void> {
+    const fd = this.fileReader.fd;
+    if (fd === 0) { return; }
+    this.fileReader.fd = 0;
+    return this.fileReader.close(fd);
+  }
+}
+
+// #region SurferRemoteSource
+// Must match the data_type values in libsurfer.rs SurferRemote::loadremotedata
+enum RemoteDataType {
+  Hierarchy = 0,
+  TimeTable = 1,
+  Signals = 2,
+  Status = 3, // get_status has no real use in the extension but is here for completeness
+}
+
+export class SurferRemoteSource implements WaveformSource {
+
+  constructor(private serverUrl: string, private bearerToken?: string) {}
+
+  // Fetches a surfer server route and hands the whole response body to the WASM parser.
+  // Returns the remote filename for Status, and an empty string otherwise.
+  private async loadRemoteData(wasmApi: WasmApi, logOutputChannel: LogFn, dataType: RemoteDataType, path: string): Promise<string> {
+    const headers: Record<string, string> = {};
+    if (this.bearerToken) {
+      headers['Authorization'] = `Bearer ${this.bearerToken}`;
+    }
+    const response = await fetch(`${this.serverUrl}/${path}`, { headers });
+    if (!response.ok) {
+      const errorMsg = `HTTP error! status: ${response.status}`;
+      logOutputChannel("Failed to connect to remote server: " + errorMsg);
+      throw new Error(errorMsg);
+    }
+
+    const data = new Uint8Array(await response.arrayBuffer());
+    return wasmApi.loadremotedata(dataType, data);
+  }
+
+  async loadNetlist(wasmApi: WasmApi, _uri: vscode.Uri, logOutputChannel: LogFn): Promise<void> {
+    logOutputChannel("Connecting to remote server: " + this.serverUrl);
+    await vscode.window.withProgress({
+      location: vscode.ProgressLocation.Notification,
+      title: "Connecting to remote server " + this.serverUrl,
+      cancellable: false
+    }, async () => {
+      await this.loadRemoteData(wasmApi, logOutputChannel, RemoteDataType.Hierarchy, 'get_hierarchy');
+    });
+  }
+
+  async loadBody(wasmApi: WasmApi, _uri: vscode.Uri, logOutputChannel: LogFn): Promise<boolean> {
+    await this.loadRemoteData(wasmApi, logOutputChannel, RemoteDataType.TimeTable, 'get_time_table');
+    return true;
+  }
+
+  async getSignalData(wasmApi: WasmApi, signalIdList: SignalId[], logOutputChannel: LogFn): Promise<void> {
+    const path = ['get_signals', ...signalIdList].join('/');
+    await this.loadRemoteData(wasmApi, logOutputChannel, RemoteDataType.Signals, path);
+  }
+
+  close(): void {}
+}
+
 // #region WasmFormatHandler
 export class WasmFormatHandler implements WaveformFileParser {
   private providerDelegate: VaporviewDocumentDelegate;
   private uri: vscode.Uri;
-  private fileType: string;
-  private fileReader: fsWrapper;
+  private source: WaveformSource;
   private wasmWorker: Worker;
   private wasmModule: WebAssembly.Module;
   private wasmApi: WasmApi | undefined;
@@ -117,15 +371,13 @@ export class WasmFormatHandler implements WaveformFileParser {
   constructor(
     providerDelegate: VaporviewDocumentDelegate,
     uri: vscode.Uri,
-    fileType: string,
-    fileReader: fsWrapper,
+    source: WaveformSource,
     wasmWorker: Worker,
     wasmModule: WebAssembly.Module,
   ) {
     this.providerDelegate = providerDelegate;
     this.uri = uri;
-    this.fileType = fileType;
-    this.fileReader = fileReader;
+    this.source = source;
     this.wasmWorker = wasmWorker;
     this.wasmModule = wasmModule;
   }
@@ -133,13 +385,12 @@ export class WasmFormatHandler implements WaveformFileParser {
   static async create(
     providerDelegate: VaporviewDocumentDelegate,
     uri: vscode.Uri,
-    fileType: string,
+    source: WaveformSource,
     wasmWorkerFile: string,
     wasmModule: WebAssembly.Module,
   ): Promise<WasmFormatHandler> {
-    const fsWrapper = await getFsWrapper(uri);
     const wasmWorker = new Worker(wasmWorkerFile);
-    const handler = new WasmFormatHandler(providerDelegate, uri, fileType, fsWrapper, wasmWorker, wasmModule);
+    const handler = new WasmFormatHandler(providerDelegate, uri, source, wasmWorker, wasmModule);
     await handler.initWasmApi();
     return handler;
   }
@@ -202,51 +453,14 @@ export class WasmFormatHandler implements WaveformFileParser {
   };
 
   async loadNetlist(): Promise<void> {
-    this.providerDelegate.logOutputChannel("Using " + this.fileReader.type + " - Loading " + this.fileType + " file: " + this.uri.fsPath);
-    await this.fileReader.loadFile(this.uri, this.fileType);
-
-    if (this.fileReader.type === 'nodeFs') {
-      await this.wasmApi!.setupFile(this.fileReader.fd);
-    } else {
-      // Workspace / virtual-FS path.
-      // Transfer ownership of the ArrayBuffer to the worker — zero extra copies.
-      const buf = this.fileReader.fileData!.buffer as ArrayBuffer;
-      await this.wasmApi!.setupFile(0, buf);
-    }
-
-    if (this.fileType === 'fst' && this.fileReader.loadStatic === false) {
-      const fstMaxStaticLoadSize = vscode.workspace.getConfiguration('vaporview').get('fstMaxStaticLoadSize');
-      this.providerDelegate.logOutputChannel(
-        this.uri.fsPath + ' is larger than the max static load size of ' + fstMaxStaticLoadSize +
-        ' MB. File will be loaded dynamically. Configure max load size in the settings menu');
-    }
-
-    await vscode.window.withProgress({
-      location: vscode.ProgressLocation.Notification,
-      title: "Parsing Netlist for " + this.uri.fsPath,
-      cancellable: false
-    }, async () => {
-      await this.wasmApi!.loadfile(BigInt(this.fileReader.fileSize), this.fileReader.fd, this.fileReader.loadStatic, this.fileReader.bufferSize);
-    });
-
+    await this.source.loadNetlist(this.wasmApi!, this.uri, this.providerDelegate.logOutputChannel);
     this.netlistTop = await this.getChildren(undefined);
     this.netlistSearchable = true;
   }
 
   async loadBody() {
-    if (this.fileType === 'vcd') {
-      await vscode.window.withProgress({
-        location: vscode.ProgressLocation.Notification,
-        title: "Parsing Waveforms for " + this.uri.fsPath,
-        cancellable: false
-      }, async () => {
-        await this.wasmApi!.readbody();
-      });
-    } else {
-      await this.wasmApi!.readbody();
-    }
-
-    if (this.fileType !== 'fst') {
+    const loadParams = await this.source.loadBody(this.wasmApi!, this.uri, this.providerDelegate.logOutputChannel);
+    if (loadParams) {
       this.loadTopLevelParameters();
     }
   }
@@ -308,7 +522,16 @@ export class WasmFormatHandler implements WaveformFileParser {
   }
 
   async getSignalData(signalIdList: SignalId[]): Promise<void> {
-    this.wasmApi!.getsignaldata(new Uint32Array(signalIdList));
+    
+    try {
+      await this.source.getSignalData(this.wasmApi!, signalIdList, this.providerDelegate.logOutputChannel);
+    } catch (error) {
+      // Unblock the webview for the requested signals
+      signalIdList.forEach(signalId => {
+        this.service.sendtransitiondatachunk(signalId, 1, 0, 0, 1, '[]');
+      });
+      throw error;
+    }
     this.loadTopLevelParameters();
   }
 
@@ -323,7 +546,7 @@ export class WasmFormatHandler implements WaveformFileParser {
       const result = await this.wasmApi!.getvaluesattime(BigInt(time), instancePaths.join(" "));
       return JSON.parse(result);
     } catch (error) {
-      this.providerDelegate.logOutputChannel("Failed to get values at time from remote server: " + error);
+      this.providerDelegate.logOutputChannel("Failed to get values at time: " + error);
       return [];
     }
   }
@@ -338,13 +561,10 @@ export class WasmFormatHandler implements WaveformFileParser {
   }
 
   async unload(): Promise<void> {
-    const fd = this.fileReader.fd;
-    if (fd !== 0) {
-      this.fileReader.fd = 0;
-      Promise.resolve(this.fileReader.close(fd)).catch((error) => {
-        this.providerDelegate.logOutputChannel("Failed to close " + this.uri.fsPath + ": " + error);
-      });
-    }
+    Promise.resolve(this.source.close()).catch((error) => {
+      this.providerDelegate.logOutputChannel("Failed to close " + this.uri.fsPath + ": " + error);
+    });
+
     if (this.wasmApi) {
       await this.wasmApi.unload();
     }

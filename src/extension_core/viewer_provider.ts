@@ -6,9 +6,8 @@ import { scaleFromUnits, logScaleFromUnits } from '../common/functions';
 import * as fs from 'fs';
 import { } from './extension';
 import { VaporviewDocument, NetlistSearchQuickPick, type WaveformFileParser, type WebviewSession } from './document';
-import { WasmFormatHandler } from './wasm_handler';
+import { WasmFormatHandler, LocalFileSource, SurferRemoteSource } from './wasm_handler';
 import { FsdbFormatHandler } from './fsdb_handler';
-import { SurferFormatHandler } from './surfer_handler';
 import { NetlistTreeDataProvider, type NetlistItem, netlistItemDragAndDropController, VaporviewStatusBar } from './tree_view';
 import path from 'path';
 import { dirname } from 'path';
@@ -380,14 +379,16 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
     let handler: WaveformFileParser;
     if (uri.scheme === 'vaporview-remote') {
       const connectionInfo = await this.getRemoteConnectionInfo(uri);
-      // Create Surfer handler
-      handler = await SurferFormatHandler.create(delegate, uri, connectionInfo.serverUrl, this.wasmWorkerFile, this.wasmModule, connectionInfo.bearerToken);
+      // Create handler backed by a remote surfer server
+      const source = new SurferRemoteSource(connectionInfo.serverUrl, connectionInfo.bearerToken);
+      handler = await WasmFormatHandler.create(delegate, uri, source, this.wasmWorkerFile, this.wasmModule);
     } else {
       const fileType = uri.fsPath.split('.').pop()?.toLocaleLowerCase() || '';
       if (fileType === 'fsdb') {
         handler = new FsdbFormatHandler(delegate, uri, async () => null);
       } else {
-        handler = await WasmFormatHandler.create(delegate, uri, fileType, this.wasmWorkerFile, this.wasmModule);
+        const source = await LocalFileSource.create(uri, fileType);
+        handler = await WasmFormatHandler.create(delegate, uri, source, this.wasmWorkerFile, this.wasmModule);
       }
     }
 

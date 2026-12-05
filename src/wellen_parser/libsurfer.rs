@@ -8,7 +8,7 @@ use crate::{_file_format, _hierarchy, _time_table, BINCODE_OPTIONS, SurferStatus
 pub struct SurferRemote;
 
 impl SurferRemote {
-  // data_type values must match RemoteDataType in surfer_handler.ts
+  // data_type values must match RemoteDataType in wasm_handler.ts
   // Returns the remote filename for status data ("{}" if it fails), and an empty string otherwise.
   // The loaders return errors with `?`; they are logged here.
   pub fn loadremotedata(data_type: u32, data: Vec<u8>) -> String {

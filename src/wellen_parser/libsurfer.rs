@@ -1,12 +1,10 @@
 use wellen::{FileFormat, Hierarchy, CompressedTimeTable};
 use bincode::Options;
-
 use crate::{_file_format, _hierarchy, _time_table, BINCODE_OPTIONS, SurferStatus, outputlog, process_hierarchy, process_time_table, send_signals};
 
-/*
-These are the four routes that the surfer server uses (get_status, get_hierarchy, get_timetable, get_signals).
-The HTTP call is done in Typescript and the full response body is passed to these functions.
-*/
+// These are the four routes that the surfer server uses (get_status, get_hierarchy, get_timetable, get_signals).
+// The HTTP call is done in Typescript and the full response body is passed to these functions.
+
 pub struct SurferRemote;
 
 impl SurferRemote {

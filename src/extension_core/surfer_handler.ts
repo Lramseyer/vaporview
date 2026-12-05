@@ -8,6 +8,13 @@ import { type NetlistItem, createScope, createVar } from './tree_view';
 import type { WaveformFileParser, NetlistSearchResult } from './document';
 import type { ValuesAtTimeResult } from '../../packages/vaporview-api/types';
 
+// Must match the data_type values in libsurfer.rs SurferRemote::loadremotedata
+enum RemoteDataType {
+  Hierarchy = 0,
+  TimeTable = 1,
+  Signals = 2,
+  Status = 3, // get_status has no real use in the extension but is here for completeness
+}
 
 export class SurferFormatHandler implements WaveformFileParser {
   private providerDelegate: VaporviewDocumentDelegate;
@@ -123,6 +130,25 @@ export class SurferFormatHandler implements WaveformFileParser {
     }
   };
 
+  // Fetches a surfer server route and hands the whole response body to the WASM parser.
+  // Returns the remote filename for Status, and an empty string otherwise.
+  async loadRemoteData(dataType: RemoteDataType, path: string): Promise<string> {
+
+    const headers: Record<string, string> = {};
+    if (this.bearerToken) {
+      headers['Authorization'] = `Bearer ${this.bearerToken}`;
+    }
+    const response = await fetch(`${this.serverUrl}/${path}`, { headers });
+    if (!response.ok) {
+      const errorMsg = `HTTP error! status: ${response.status}`
+      this.providerDelegate.logOutputChannel("Failed to connect to remote server: " + errorMsg);
+      throw new Error(errorMsg);
+    }
+
+    const data = new Uint8Array(await response.arrayBuffer());
+    return this.wasmApi!.loadremotedata(dataType, data);
+  }
+
   async loadNetlist(): Promise<void> {
     this.providerDelegate.logOutputChannel("Connecting to remote server: " + this.serverUrl);
 
@@ -131,12 +157,7 @@ export class SurferFormatHandler implements WaveformFileParser {
       title: "Connecting to remote server " + this.serverUrl,
       cancellable: false
     }, async () => {
-      try {
-        await loadRemoteData(this.serverUrl, this.wasmApi!, RemoteDataType.Hierarchy, 'get_hierarchy', this.bearerToken);
-      } catch (error) {
-        this.providerDelegate.logOutputChannel("Failed to connect to remote server: " + error);
-        throw error;
-      }
+      await this.loadRemoteData(RemoteDataType.Hierarchy, 'get_hierarchy');
     });
 
     this.netlistTop = await this.getChildren(undefined);
@@ -145,13 +166,7 @@ export class SurferFormatHandler implements WaveformFileParser {
 
   async loadBody(): Promise<void> {
 
-    try {
-      await loadRemoteData(this.serverUrl, this.wasmApi!, RemoteDataType.TimeTable, 'get_time_table', this.bearerToken);
-    } catch (error) {
-      this.providerDelegate.logOutputChannel("Failed to connect to remote server: " + error);
-      throw error;
-    }
-
+    await this.loadRemoteData(RemoteDataType.TimeTable, 'get_time_table');
     this.loadTopLevelParameters();
   }
 
@@ -212,23 +227,14 @@ export class SurferFormatHandler implements WaveformFileParser {
   }
 
   async getSignalData(signalIdList: SignalId[]): Promise<void> {
+    const path = ['get_signals', ...signalIdList].join('/');
     try {
-      const path = ['get_signals', ...signalIdList].join('/');
-      await loadRemoteData(this.serverUrl, this.wasmApi!, RemoteDataType.Signals, path, this.bearerToken);
+      await this.loadRemoteData(RemoteDataType.Signals, path);
     } catch (error) {
-      this.providerDelegate.logOutputChannel("Failed to get signal data from remote server: " + error);
-      // Send empty signal data for failed signals
       signalIdList.forEach(signalId => {
-        this.postMessageToWebview({
-          command: 'update-waveform-chunk',
-          signalId: signalId,
-          transitionDataChunk: '[]',
-          totalChunks: 1,
-          chunkNum: 0,
-          min: 0,
-          max: 1
-        });
+        this.service.sendtransitiondatachunk(signalId, 1, 0, 0, 1, '[]');
       });
+      throw(error);
     }
     this.loadTopLevelParameters();
   }
@@ -270,27 +276,4 @@ export class SurferFormatHandler implements WaveformFileParser {
     this.unload();
     this.wasmWorker.terminate();
   }
-}
-
-// Must match the data_type values in libsurfer.rs SurferRemote::loadremotedata
-enum RemoteDataType {
-  Hierarchy = 0,
-  TimeTable = 1,
-  Signals = 2,
-  Status = 3, // get_status has no real use in the extension but is here for completeness
-}
-
-// Fetches a surfer server route and hands the whole response body to the WASM parser.
-// Returns the remote filename for Status, and an empty string otherwise.
-async function loadRemoteData(server: string, wasmApi: WasmApi, dataType: RemoteDataType, path: string, bearerToken?: string): Promise<string> {
-
-  const headers: Record<string, string> = {};
-  if (bearerToken) {
-    headers['Authorization'] = `Bearer ${bearerToken}`;
-  }
-  const response = await fetch(`${server}/${path}`, { headers });
-  if (!response.ok) {throw new Error(`HTTP error! status: ${response.status}`);}
-
-  const data = new Uint8Array(await response.arrayBuffer());
-  return wasmApi.loadremotedata(dataType, data);
 }

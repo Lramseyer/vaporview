@@ -23,8 +23,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install wasm-tools
-        run: cargo install wasm-tools
+      - name: Install wasm-bindgen CLI
+        # Must match the wasm-bindgen crate version pinned in Cargo.toml
+        run: cargo install wasm-bindgen-cli --version "=0.2.130" --locked
 
       - run: npm ci
 

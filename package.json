@@ -1603,6 +1603,7 @@
     "vscode-shiki-bridge": "^0.5.2"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/culori": "^4.0.1",
     "@types/node": "^18.14.6",
     "@types/vscode": "^1.102.0",
@@ -1627,7 +1628,7 @@
     "compile-fsdb": "npm run compile-addon && npm run compile-wasm && npm run check-types && node esbuild.js",
     "check-types": "tsc --noEmit && tsc --noEmit -p tsconfig.webview.json",
     "test:wcp": "tsc -p tsconfig.wcp-test.json && node --test out/wcp-test/src/extension_core/test/wcp_server.test.js",
-    "lint": "eslint src/extension_core src/common src/webview packages/vaporview-api --ext .ts",
+    "lint": "eslint src/extension_core src/common src/webview packages/vaporview-api",
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",

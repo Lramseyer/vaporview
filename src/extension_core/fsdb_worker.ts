@@ -31,6 +31,8 @@ let fsdbAddon: FsdbAddon | null = null;
 try {
     // This is now a user setting
     // const addonPath = vscode.workspace.getConfiguration('vaporview').get('fsdbAddonPath');
+    // Native addon: must be loaded at runtime via require()
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
     fsdbAddon = require('../build/Release/fsdb_reader.node');
     // fsdbAddon = require(addonPath);
 } catch (error: unknown) {

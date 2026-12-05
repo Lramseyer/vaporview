@@ -232,7 +232,7 @@ export type CompressedValueChangeDataChunk = {
   command: 'update-waveform-chunk-compressed';
   signalId: SignalId;
   signalWidth: number;
-  compressedDataChunk: number[];
+  compressedDataChunk: Uint8Array; // sent as binary via webview.postMessage, not JSON
   totalChunks: number;
   chunkNum: number;
   min: number;

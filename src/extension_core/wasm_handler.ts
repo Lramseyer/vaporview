@@ -442,7 +442,9 @@ export class WasmFormatHandler implements WaveformFileParser {
         command: 'update-waveform-chunk-compressed',
         signalId: signalid,
         signalWidth: signalwidth,
-        compressedDataChunk: Array.from(compresseddata),
+        // Pass the Uint8Array as-is: webview.postMessage serializes typed arrays as
+        // binary. Array.from() would turn each byte into a JSON number (~3-4x larger).
+        compressedDataChunk: compresseddata,
         totalChunks: totalchunks,
         chunkNum: chunknum,
         min: min,

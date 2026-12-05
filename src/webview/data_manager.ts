@@ -206,8 +206,8 @@ export class WaveformDataManager {
       this.valueChangeDataTemp[signalId].originalSize = message.originalSize;
     }
 
-    // Store the compressed chunk as Uint8Array
-    this.valueChangeDataTemp[signalId].compressedChunks[message.chunkNum] = new Uint8Array(message.compressedDataChunk);
+    // Chunk arrives as a Uint8Array already; no copy needed
+    this.valueChangeDataTemp[signalId].compressedChunks[message.chunkNum] = message.compressedDataChunk;
     this.valueChangeDataTemp[signalId].chunkLoaded[message.chunkNum] = true;
     const allChunksLoaded = this.valueChangeDataTemp[signalId].chunkLoaded.every((chunk: boolean) => {return chunk;});
 

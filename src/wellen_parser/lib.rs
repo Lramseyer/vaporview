@@ -4,6 +4,7 @@ use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use lazy_static::lazy_static;
 use std::sync::Mutex;
 use std::cmp::max;
+use std::collections::{HashMap, HashSet};
 use wellen::{FileFormat, Hierarchy, ItemRef, ScopeRef, Signal, SignalRef, SignalSource, TimeTable, TimescaleUnit, WellenError, VarRef, Scope};
 use wellen::viewers::{read_body, read_header, ReadBodyContinuation, HeaderResult};
 use wellen::LoadOptions;
@@ -65,7 +66,9 @@ lazy_static! {
   static ref _body: Mutex<ReadBodyEnum> = Mutex::new(ReadBodyEnum::None);
   static ref _time_table: Mutex<Option<TimeTable>> = Mutex::new(None);
   static ref _signal_source: Mutex<Option<SignalSource>> = Mutex::new(None);
-  static ref _param_table: Mutex<Option<Vec<(u32, String)>>> = Mutex::new(None);
+  // signal id -> parameter value. A HashMap because get_parameter_value() is called
+  // for every var in getchildren() and searchnetlist().
+  static ref _param_table: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
   static ref _param_id_list: Mutex<Option<Vec<SignalRef>>> = Mutex::new(None);
 }
 
@@ -151,20 +154,24 @@ fn load_parameters_and_signals(signal_id_list: Vec<SignalRef>, hierarchy: &Hiera
   let all_signal_ids = [param_id_list.to_vec(), signal_id_list.clone()].concat();
   let signal_data = signal_source.load_signals(&all_signal_ids, hierarchy, false);
   let mut return_signals = Vec::new();
-  let mut param_table = Vec::new();
+  let mut param_table = HashMap::with_capacity(param_id_list.len());
+
+  // HashSets so the membership checks below are O(1) instead of a linear scan per signal
+  let param_id_set: HashSet<SignalRef> = param_id_list.iter().copied().collect();
+  let signal_id_set: HashSet<SignalRef> = signal_id_list.iter().copied().collect();
 
   // Consume signal_data, process params immediately, keep return signals
   for signal in signal_data {
     let signal_ref = signal.signal_ref();
-    if param_id_list.contains(&signal_ref) {
+    if param_id_set.contains(&signal_ref) {
       let index = signal.get_first_time_idx();
       let data_offset = index.and_then(|i| signal.get_offset(i));
       if let Some(offset) = data_offset {
         let value = signal.get_value_at(&offset, 0);
-        param_table.push((signal_ref.index() as u32, value.to_string()));
+        param_table.insert(signal_ref.index() as u32, value.to_string());
       }
     }
-    if signal_id_list.contains(&signal_ref) {
+    if signal_id_set.contains(&signal_ref) {
       return_signals.push(signal);
     }
   }
@@ -178,18 +185,7 @@ fn load_parameters_and_signals(signal_id_list: Vec<SignalRef>, hierarchy: &Hiera
 
 fn get_parameter_value(signalid: u32) -> Option<String> {
   let global_param_table = _param_table.lock().unwrap();
-  let param_table = global_param_table.as_ref();
-  if param_table.is_none() {
-    return None;
-  } else {
-    let param_table = param_table.unwrap();
-    for (id, value) in param_table.iter() {
-      if *id == signalid {
-        return Some(value.clone());
-      }
-    }
-  }
-  None
+  global_param_table.as_ref()?.get(&signalid).cloned()
 }
 
 fn parse_value_change_data_json(signal: &Signal, time_index: &[u32], signalid: u32) {

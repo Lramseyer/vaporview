@@ -228,23 +228,33 @@ export class WaveformDataManager {
         offset += chunk.length;
       }
 
-      // Decompress the LZ4 frame data (size is included in frame header)
+      // Decompress the LZ4 frame data. Passing the exact original size lets lz4js
+      // allocate the output once, rather than over-allocating and slicing a copy.
       const originalSize = this.valueChangeDataTemp[signalId].originalSize;
-      const decompressedData = LZ4.decompress(fullCompressedData);
-      const byteIncrement = 8 + message.signalWidth;
+      const decompressedData: Uint8Array = LZ4.decompress(fullCompressedData, originalSize);
+      const signalWidth   = message.signalWidth;
+      const byteIncrement = 8 + signalWidth;
+      const byteLength    = decompressedData.byteLength;
       let time = 0;
       const transitionData: ValueChange[] = [];
-      
-      // Create DataView once from the entire decompressed data
-      const dataView = new DataView(decompressedData.buffer, decompressedData.byteOffset, decompressedData.byteLength);
-      
-      for (let i = 0; i < decompressedData.length; i += byteIncrement) {
+
+      // Record layout: [u64 LE delta time][signalWidth ASCII value bytes], repeated.
+      const dataView = new DataView(decompressedData.buffer, decompressedData.byteOffset, byteLength);
+
+      // Decode the whole buffer to a string once. latin1 (windows-1252) is a
+      // single-byte decoding, so string index === byte index, and the ASCII value
+      // bytes decode unchanged. Each value is then a cheap substring, instead of
+      // allocating a slice + spreading it into String.fromCharCode per transition.
+      // (The time bytes decode to junk characters, but we never read those ranges.)
+      const decodedText = new TextDecoder('latin1').decode(decompressedData);
+
+      for (let i = 0; i + byteIncrement <= byteLength; i += byteIncrement) {
+        // Read the u64 as two u32 halves to avoid BigInt; exact up to 2^53
+        const deltaLow  = dataView.getUint32(i, true);
+        const deltaHigh = dataView.getUint32(i + 4, true);
+        time += deltaHigh * 4294967296 + deltaLow;
         const j = i + 8;
-        // Read u64 directly from the DataView at offset i
-        const deltaTime = dataView.getBigUint64(i, true);
-        const value = String.fromCharCode(...decompressedData.slice(j, j + message.signalWidth));
-        time += Number(deltaTime);
-        transitionData.push([time, value]);
+        transitionData.push([time, decodedText.substring(j, j + signalWidth)]);
       }
 
       if (!this.requestActive) {

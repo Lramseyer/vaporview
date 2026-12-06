@@ -228,39 +228,37 @@ fn parse_value_change_data_json(signal: &Signal, time_index: &[u32], signalid: u
   }
 }
 
-fn parse_value_change_data_lz4(signal: &Signal, time_index: &[u32], signalid: u32) {
+fn parse_value_change_data_lz4(signal: &Signal, time_index: &[u32], signalid: u32, width: u32) {
   let global_time_table = _time_table.lock().unwrap();
   let time_table = global_time_table.as_ref().unwrap();
 
   let transitions = signal.iter_changes();
 
   let mut i: usize = 0;
-  let mut min: f64 = 0.0;
-  let mut max: f64 = 0.0;
-  let mut result = Vec::<u8>::new();
+  // This path only handles bit vectors (see send_signals), so there is no Real min/max to track
+  let min: f64 = 0.0;
+  let max: f64 = 0.0;
+  // Each record is an 8-byte delta time plus one ASCII byte per bit, so the final size is known
+  let mut result = Vec::<u8>::with_capacity(time_index.len() * (8 + width as usize));
   let mut prev_time = 0;
-  let mut v: String = String::new();
 
   for (_, value) in transitions {
-    v = value.to_string();
     let time = time_table[time_index[i] as usize];
     let delta_time = time - prev_time;
-    match value {
-      wellen::SignalValueRef::Real(v) => {
-        min = f64::min(min, v);
-        max = f64::max(max, v);
-      },
-      _ => {}
-    }
     // store u64 as raw bytes (8 bytes in little-endian format)
-    let delta_time_bytes = delta_time.to_le_bytes();
-    result.extend_from_slice(&delta_time_bytes);
-    result.extend_from_slice(v.as_bytes());
+    result.extend_from_slice(&delta_time.to_le_bytes());
+    match value {
+      // Write the bits straight into the output buffer. value.to_string() would
+      // allocate twice per transition (to_bit_string(), then the Display copy).
+      wellen::SignalValueRef::BitVec(bits) => {
+        result.extend(bits.iter_msb_to_lsb().map(|b| b.as_ascii() as u8));
+      },
+      other => result.extend_from_slice(other.to_string().as_bytes()),
+    }
 
     prev_time = time;
     i += 1;
   }
-  let width = v.len() as u32;
 
   // Try LZ4 compression first, fallback to uncompressed if compression doesn't help or fails
   let original_size = result.len();
@@ -790,7 +788,7 @@ fn send_signals (signal_list: Vec<Signal>) {
     let use_compression = (width > 0) && (vc_data_size > 65000);
 
     if use_compression {
-      parse_value_change_data_lz4(signal, &time_index, signalid);
+      parse_value_change_data_lz4(signal, &time_index, signalid, width);
     } else {
       parse_value_change_data_json(signal, &time_index, signalid);
     }

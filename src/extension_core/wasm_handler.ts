@@ -7,6 +7,7 @@ import type { EnumQueueEntry, SignalId, ValueChangeDataChunk, CompressedValueCha
 import type { VaporviewDocumentDelegate } from './viewer_provider';
 import { type NetlistItem, createScope, createVar } from './tree_view';
 import type { WaveformFileParser, NetlistSearchResult } from './document';
+import { fetchRemoteBytes } from './remote_fetch';
 import type { ValuesAtTimeResult } from '../../packages/vaporview-api/types';
 
 /**
@@ -306,14 +307,14 @@ export class SurferRemoteSource implements WaveformSource {
     if (this.bearerToken) {
       headers['Authorization'] = `Bearer ${this.bearerToken}`;
     }
-    const response = await fetch(`${this.serverUrl}/${path}`, { headers });
-    if (!response.ok) {
-      const errorMsg = `HTTP error! status: ${response.status}`;
+    let data: Uint8Array;
+    try {
+      data = await fetchRemoteBytes(`${this.serverUrl}/${path}`, headers);
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error);
       logOutputChannel("Failed to connect to remote server: " + errorMsg);
-      throw new Error(errorMsg);
+      throw error;
     }
-
-    const data = new Uint8Array(await response.arrayBuffer());
     return wasmApi.loadremotedata(dataType, data);
   }
 

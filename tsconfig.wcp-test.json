@@ -9,6 +9,8 @@
   },
   "include": [
     "src/extension_core/wcp/**/*.ts",
-    "src/extension_core/test/wcp_server.test.ts"
+    "src/extension_core/remote_fetch.ts",
+    "src/extension_core/test/wcp_server.test.ts",
+    "src/extension_core/test/remote_fetch.test.ts"
   ]
 }

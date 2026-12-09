@@ -1627,7 +1627,7 @@
     "compile": "npm run compile-wasm && npm run check-types && node esbuild.js",
     "compile-fsdb": "npm run compile-addon && npm run compile-wasm && npm run check-types && node esbuild.js",
     "check-types": "tsc --noEmit && tsc --noEmit -p tsconfig.webview.json",
-    "test:wcp": "tsc -p tsconfig.wcp-test.json && node --test out/wcp-test/src/extension_core/test/wcp_server.test.js",
+    "test:wcp": "tsc -p tsconfig.wcp-test.json && node --test out/wcp-test/src/extension_core/test/wcp_server.test.js out/wcp-test/src/extension_core/test/remote_fetch.test.js",
     "lint": "eslint src/extension_core src/common src/webview packages/vaporview-api",
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",

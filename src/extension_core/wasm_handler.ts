@@ -7,7 +7,6 @@ import type { EnumQueueEntry, SignalId, ValueChangeDataChunk, CompressedValueCha
 import type { VaporviewDocumentDelegate } from './viewer_provider';
 import { type NetlistItem, createScope, createVar } from './tree_view';
 import type { WaveformFileParser, NetlistSearchResult } from './document';
-import { fetchRemoteBytes } from './remote_fetch';
 import type { ValuesAtTimeResult } from '../../packages/vaporview-api/types';
 
 /**
@@ -296,6 +295,8 @@ enum RemoteDataType {
   Status = 3, // get_status has no real use in the extension but is here for completeness
 }
 
+const REMOTE_REQUEST_TIMEOUT_MS = 120_000;
+
 export class SurferRemoteSource implements WaveformSource {
 
   constructor(private serverUrl: string, private bearerToken?: string) {}
@@ -307,13 +308,21 @@ export class SurferRemoteSource implements WaveformSource {
     if (this.bearerToken) {
       headers['Authorization'] = `Bearer ${this.bearerToken}`;
     }
+    // A server that accepts the connection but never answers would otherwise hang the load forever.
     let data: Uint8Array;
     try {
-      data = await fetchRemoteBytes(`${this.serverUrl}/${path}`, headers);
+      const response = await fetch(`${this.serverUrl}/${path}`, { headers, signal: AbortSignal.timeout(REMOTE_REQUEST_TIMEOUT_MS) });
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+      data = new Uint8Array(await response.arrayBuffer());
     } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error);
+      const timedOut = error instanceof Error && error.name === 'TimeoutError';
+      const errorMsg = timedOut
+        ? `Timed out after ${REMOTE_REQUEST_TIMEOUT_MS} ms waiting for the remote server`
+        : error instanceof Error ? error.message : String(error);
       logOutputChannel("Failed to connect to remote server: " + errorMsg);
-      throw error;
+      throw timedOut ? new Error(errorMsg, { cause: error }) : error;
     }
     return wasmApi.loadremotedata(dataType, data);
   }

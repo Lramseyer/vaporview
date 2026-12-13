@@ -2,16 +2,11 @@ import { NetlistId, SignalId, RowId, EnumData, EnumEntry, type ValueChange, Wind
 import { viewerState, dataManager, rowHandler, vscodeWrapper } from "./vaporview";
 import { NetlistVariable } from "./signal_item";
 import { createInstancePath } from '../common/functions';
+import { buildWaveDromExport, type WaveDromEntry } from './wavedrom_export';
 
 // Maximum number of transitions to display
 // Maybe I should make dataManager a user setting in the future...
 const MAX_TRANSITIONS = 32;
-
-interface WaveDromEntry {
-  name: string;
-  wave: string;
-  data?: string[];
-}
 
 export function copyWaveDrom() {
 
@@ -136,14 +131,13 @@ export function copyWaveDrom() {
   //console.log(waveDromData);
 
   // write the waveDrom JSON to the clipboard
-  let result = '{"signal": [\n';
+  const signals: WaveDromEntry[] = [];
   viewerState.displayedSignalsFlat.forEach((rowId) => {
     const netlistId = rowHandler.rowItems[rowId].netlistId;
     if (netlistId === undefined || waveDromData[netlistId] === undefined) {return;}
-    const signalData = waveDromData[netlistId].json;
-    result += '  ' + JSON.stringify(signalData) + ',\n';
+    signals.push(waveDromData[netlistId].json);
   });
-  result += ']}';
+  const result = buildWaveDromExport(signals);
 
   if (transitionCount >= MAX_TRANSITIONS) {
     vscodeWrapper.showMessage(

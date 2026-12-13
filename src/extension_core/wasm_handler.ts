@@ -295,6 +295,8 @@ enum RemoteDataType {
   Status = 3, // get_status has no real use in the extension but is here for completeness
 }
 
+const REMOTE_REQUEST_TIMEOUT_MS = 120_000;
+
 export class SurferRemoteSource implements WaveformSource {
 
   constructor(private serverUrl: string, private bearerToken?: string) {}
@@ -306,14 +308,22 @@ export class SurferRemoteSource implements WaveformSource {
     if (this.bearerToken) {
       headers['Authorization'] = `Bearer ${this.bearerToken}`;
     }
-    const response = await fetch(`${this.serverUrl}/${path}`, { headers });
-    if (!response.ok) {
-      const errorMsg = `HTTP error! status: ${response.status}`;
+    // A server that accepts the connection but never answers would otherwise hang the load forever.
+    let data: Uint8Array;
+    try {
+      const response = await fetch(`${this.serverUrl}/${path}`, { headers, signal: AbortSignal.timeout(REMOTE_REQUEST_TIMEOUT_MS) });
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+      data = new Uint8Array(await response.arrayBuffer());
+    } catch (error) {
+      const timedOut = error instanceof Error && error.name === 'TimeoutError';
+      const errorMsg = timedOut
+        ? `Timed out after ${REMOTE_REQUEST_TIMEOUT_MS} ms waiting for the remote server`
+        : error instanceof Error ? error.message : String(error);
       logOutputChannel("Failed to connect to remote server: " + errorMsg);
-      throw new Error(errorMsg);
+      throw timedOut ? new Error(errorMsg, { cause: error }) : error;
     }
-
-    const data = new Uint8Array(await response.arrayBuffer());
     return wasmApi.loadremotedata(dataType, data);
   }
 

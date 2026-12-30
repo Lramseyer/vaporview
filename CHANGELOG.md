@@ -2,10 +2,11 @@
 
 ## 1.6.2 - Upcoming Release
 
-- Added search buttons to scopes in netlist search to confine search
+- Added search buttons to scopes in netlist search to refine search
 - Fix wasm file descriptor glitch with multiple large FST files @heyfey
 - Migrate wasm from wit to wasm-bindgen
 - Misc optimizations signal and parameter loading on large waveform dumps
+- Fix WaveDrom output so that it doesn't produce trailing comma @Mohith-Kumar28
 
 ## 1.6.1 - 11/6/2026 - Latest Release
 

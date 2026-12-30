@@ -137,13 +137,17 @@ export function copyWaveDrom() {
 
   // write the waveDrom JSON to the clipboard
   let result = '{"signal": [\n';
+  let first = true;
   viewerState.displayedSignalsFlat.forEach((rowId) => {
     const netlistId = rowHandler.rowItems[rowId].netlistId;
     if (netlistId === undefined || waveDromData[netlistId] === undefined) {return;}
-    const signalData = waveDromData[netlistId].json;
-    result += '  ' + JSON.stringify(signalData) + ',\n';
+    // WaveDrom reads this with JSON.parse, and RFC 8259 section 5 only allows a
+    // comma between elements, so the last signal must not be followed by one.
+    if (!first) {result += ',\n';}
+    first = false;
+    result += '  ' + JSON.stringify(waveDromData[netlistId].json);
   });
-  result += ']}';
+  result += '\n]}';
 
   if (transitionCount >= MAX_TRANSITIONS) {
     vscodeWrapper.showMessage(

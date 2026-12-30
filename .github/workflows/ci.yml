@@ -43,3 +43,19 @@ jobs:
 
       - name: Bundle (esbuild)
         run: node esbuild.js
+
+  zanadir:
+    # Report only: lists which kinds of checks the workflows run and whether each can fail the build.
+    # Add fail-on-weakened: true under with: to make it a gate.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: MustacheCase/zanadir-action@2cc2be8f0565dd5101fe54652398ad4005eff8ec # v1.45
+        with:
+          dir: .
+          excluded-categories: Performance Testing,End Of Life
